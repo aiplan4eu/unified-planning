@@ -102,9 +102,7 @@ class TestIntParametersAndVariablesRemover(unittest_TestCase):
                 for (n,), compiled in actions.items():
                     marks = [self.marked(j) for j in range(1, n.constant_value() + 1)]
                     expected = combine(marks).simplify()
-                    self.assertEqual(
-                        compiled.preconditions, [] if expected.is_true() else [expected]
-                    )
+                    self.assertEqual(And(compiled.preconditions).simplify(), expected)
                     self.assertEqual({e.fluent for e in compiled.effects}, set(marks))
                     self.assertTrue(all(not e.forall for e in compiled.effects))
                 self.assertFalse(result.problem.kind.has_int_variables_in_conditions())
@@ -121,7 +119,7 @@ class TestIntParametersAndVariablesRemover(unittest_TestCase):
         compiled = self.compile_action(action).problem
         self.assertEqual(compiled.goals, [And(self.marked(1), self.marked(2))])
         expected = And(self.marked(1), self.marked(0), self.marked(2))
-        self.assertEqual(compiled.actions[0].preconditions, [expected])
+        self.assertEqual(And(compiled.actions[0].preconditions), expected)
 
     def test_nonconstant_range_is_rejected(self):
         for i, message in (
@@ -460,15 +458,23 @@ class TestIntParametersAndVariablesRemover(unittest_TestCase):
         self.assertEqual([e.fluent for e in compiled.effects], [x(site, 1)])
         self.assertEqual(compiled.effects[0].forall, (site,))
 
-    def test_conflicting_effects_discard_instance(self):
+    def test_inapplicable_instances_are_discarded(self):
         x = Fluent("x", IntType(0, 1))
         self.problem.add_fluent(x, default_initial_value=0)
-        action = InstantaneousAction("set", n=IntType(0, 1))
-        i = Variable("i", IntType(), lower_bound=0, upper_bound=action.parameter("n"))
-        # For n = 1, the effect expands into x := 0 and x := 1.
-        action.add_effect(x, i, forall=(i,))
-        instances = self.integer_instances(self.compile_action(action))
-        self.assertEqual(set(instances), {(Int(0),)})
+        conflicting = InstantaneousAction("set", n=IntType(0, 1))
+        i = Variable(
+            "i", IntType(), lower_bound=0, upper_bound=conflicting.parameter("n")
+        )
+        # For n = 1, the effect expands into x := 0 and x := 1
+        conflicting.add_effect(x, i, forall=(i,))
+        contradictory = InstantaneousAction("check", n=IntType(0, 1))
+        # For n = 0, the preconditions are marked(0) and not marked(0)
+        contradictory.add_precondition(self.marked(contradictory.parameter("n")))
+        contradictory.add_precondition(Not(self.marked(0)))
+        for action, kept in ((conflicting, Int(0)), (contradictory, Int(1))):
+            with self.subTest(action=action.name):
+                instances = self.integer_instances(self.compile_action(action))
+                self.assertEqual(set(instances), {(kept,)})
 
     def test_partial_bounds_and_numeric_effects(self):
         for bounds in [(None, None), (0, None), (None, 3)]:

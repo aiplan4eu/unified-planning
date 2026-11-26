@@ -50,6 +50,8 @@ from unified_planning.model import (
 )
 from unified_planning.model.problem_kind_versioning import LATEST_PROBLEM_KIND_VERSION
 from unified_planning.engines.compilers.utils import (
+    check_and_simplify_conditions,
+    check_and_simplify_preconditions,
     get_fresh_name,
     lift_action_instance,
 )
@@ -861,9 +863,11 @@ class IntParametersAndVariablesRemover(engines.engine.Engine, CompilerMixin):
                 transformed = self._transform_expression(
                     problem, new_problem, expression, int_param_map, instantiation
                 )
-                if transformed is None or transformed.is_false():
+                if transformed is None:
                     return None
                 if isinstance(new_action, InstantaneousAction):
+                    if transformed.is_false():
+                        return None
                     new_action.add_precondition(transformed)
                 else:
                     assert interval is not None
@@ -894,6 +898,24 @@ class IntParametersAndVariablesRemover(engines.engine.Engine, CompilerMixin):
                         new_action.set_simulated_effect(timing, simulated)
                 except UPConflictingEffectsException:
                     return None
+
+        # Simplify all conditions together, so that contradictions between different conditions discard the instance
+        simplifier = new_problem.environment.simplifier
+        if isinstance(new_action, InstantaneousAction):
+            feasible, _ = check_and_simplify_preconditions(
+                new_problem, new_action, simplifier
+            )
+            if not feasible:
+                return None
+        else:
+            feasible, new_conditions = check_and_simplify_conditions(
+                new_problem, new_action, simplifier
+            )
+            if not feasible:
+                return None
+            new_action.clear_conditions()
+            for interval, condition in new_conditions:
+                new_action.add_condition(interval, condition)
         return new_action
 
     def _instantiate_action(
