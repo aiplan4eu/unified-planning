@@ -460,6 +460,16 @@ class TestIntParametersAndVariablesRemover(unittest_TestCase):
         self.assertEqual([e.fluent for e in compiled.effects], [x(site, 1)])
         self.assertEqual(compiled.effects[0].forall, (site,))
 
+    def test_conflicting_effects_discard_instance(self):
+        x = Fluent("x", IntType(0, 1))
+        self.problem.add_fluent(x, default_initial_value=0)
+        action = InstantaneousAction("set", n=IntType(0, 1))
+        i = Variable("i", IntType(), lower_bound=0, upper_bound=action.parameter("n"))
+        # For n = 1, the effect expands into x := 0 and x := 1.
+        action.add_effect(x, i, forall=(i,))
+        instances = self.integer_instances(self.compile_action(action))
+        self.assertEqual(set(instances), {(Int(0),)})
+
     def test_partial_bounds_and_numeric_effects(self):
         for bounds in [(None, None), (0, None), (None, 3)]:
             with self.subTest(bounds=bounds):

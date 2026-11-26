@@ -18,7 +18,11 @@ from itertools import product
 from fractions import Fraction
 import warnings
 import unified_planning as up
-from unified_planning.exceptions import UPProblemDefinitionError, UPUsageError
+from unified_planning.exceptions import (
+    UPConflictingEffectsException,
+    UPProblemDefinitionError,
+    UPUsageError,
+)
 from unified_planning.model.fnode import FNode
 import unified_planning.engines as engines
 from unified_planning.engines.mixins.compiler import CompilationKind, CompilerMixin
@@ -757,7 +761,11 @@ class IntParametersAndVariablesRemover(engines.engine.Engine, CompilerMixin):
                             assert timing is not None
                             new_action.add_condition(timing, guard)
                     if transformed is not None:
-                        self._add_effect_to_action(new_action, transformed, timing)
+                        try:
+                            self._add_effect_to_action(new_action, transformed, timing)
+                        except UPConflictingEffectsException:
+                            # As in the grounder, the instance is just invalid.
+                            return False
         return True
 
     def _transform_timed_effects(self, problem: Problem, new_problem: Problem):
@@ -878,11 +886,14 @@ class IntParametersAndVariablesRemover(engines.engine.Engine, CompilerMixin):
                 )
                 if simulated is None:
                     return None
-                if isinstance(new_action, InstantaneousAction):
-                    new_action.set_simulated_effect(simulated)
-                else:
-                    assert timing is not None
-                    new_action.set_simulated_effect(timing, simulated)
+                try:
+                    if isinstance(new_action, InstantaneousAction):
+                        new_action.set_simulated_effect(simulated)
+                    else:
+                        assert timing is not None
+                        new_action.set_simulated_effect(timing, simulated)
+                except UPConflictingEffectsException:
+                    return None
         return new_action
 
     def _instantiate_action(
