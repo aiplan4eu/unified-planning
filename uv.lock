@@ -4863,14 +4863,15 @@ wheels = [
 
 [[package]]
 name = "up-symk"
-version = "1.6.0"
+version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "setuptools" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/63/1707cb70b6d9934cbd125794473f682e480419388ac4d04b13eb7f39684e/up_symk-1.6.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:c72bab1834474f3ab760199ac09120485805b93dde4044ecb6651174e2d898c6", size = 2142443, upload-time = "2026-07-30T08:51:55.524Z" },
-    { url = "https://files.pythonhosted.org/packages/6a/e1/a3a13b16f5a1fde2f23c3df32922375abdbaa9f39f3a051c773456a1a14f/up_symk-1.6.0-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4f4b7eaca208ebeec30924b78c271906f8370ba1084e0684898092e027214e94", size = 62667068, upload-time = "2026-07-30T08:51:57.467Z" },
+    { url = "https://files.pythonhosted.org/packages/69/c7/3e76bd99e426ac51864158d5ac56e547a2403f3088f2be160bc52b4ae3f5/up_symk-1.7.0-py3-none-macosx_15_0_arm64.whl", hash = "sha256:2f9a2a69bae6b6036390e1f9496eaf0ef1a195ab4995e0de7f49474cf55a580b", size = 2005388, upload-time = "2026-12-02T09:58:25.617Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/ca/efaf01721e7147afaba9a7a8b15544ee949d48fe023eda8c979caedf1d24/up_symk-1.7.0-py3-none-macosx_15_0_x86_64.whl", hash = "sha256:8e3baeb063a042abf86d912cb31e2dbdaee1d76cc4072fcd4ba3ddadedc98128", size = 2218592, upload-time = "2026-12-02T09:58:27.169Z" },
+    { url = "https://files.pythonhosted.org/packages/26/3d/872ba92da711208bb4a133c709e42e67580d842d1249408cea97f114f9ff/up_symk-1.7.0-py3-none-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:08db1836504c3a790784ba9e3ed9406dfe529ed803f61e5280a5aeb40d75d27b", size = 3085477, upload-time = "2026-12-02T09:58:28.597Z" },
 ]
 
 [[package]]
