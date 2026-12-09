@@ -35,6 +35,7 @@ FEATURES = {
         "CONTINGENT",
         "ACTION_BASED_MULTI_AGENT",
         "SCHEDULING",
+        "PLANNING_SCHEDULING",
         "TAMP",
         "SAMP",
     ],

@@ -31,6 +31,9 @@ Problem Kinds
      - SCHEDULING
      - The problem is a scheduling problem where a known set of activities need to be scheduled in time.
    * -
+     - PLANNING_SCHEDULING
+     - The problem is an action-based problem with activities, which occur at most once, and constraints over their presence and timepoints.
+   * -
      - TAMP
      - The problem is a *Task and Motion Planning* problem.
    * -
