@@ -49,15 +49,22 @@ class TestPlanningSchedulingProblem(unittest_TestCase):
     def test_names_are_unique(self):
         pb, a, b = _two_activities()
         with self.assertRaises(UPProblemDefinitionError):
-            pb.add_activity("a")
+            pb.add_activity("a", duration=1)
         with self.assertRaises(UPProblemDefinitionError):
-            pb.add_activity("switch")  # an action
+            pb.add_activity("switch", duration=1)  # an action
         with self.assertRaises(UPProblemDefinitionError):
-            pb.add_activity("line")  # a fluent
+            pb.add_activity("line", duration=1)  # a fluent
         with self.assertRaises(UPProblemDefinitionError):
             pb.add_action(InstantaneousAction("b"))
         with self.assertRaises(UPProblemDefinitionError):
             pb.get_activity("c")
+
+    def test_positive_duration(self):
+        pb, a, b = _two_activities()
+        for duration in (0, -1):
+            with self.assertRaises(UPProblemDefinitionError):
+                pb.add_activity("c", duration=duration)
+        self.assertFalse(pb.has_activity("c"))
 
     def test_projection(self):
         pb, a, b = _two_activities()

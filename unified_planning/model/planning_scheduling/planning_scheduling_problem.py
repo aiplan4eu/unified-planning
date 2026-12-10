@@ -33,7 +33,8 @@ class PlanningSchedulingProblem(Problem):
     - Actions may occur any number of times in a plan, as in a :class:`Problem`.
     - An *activity* occurs at most once. A mandatory activity occurs exactly once; an optional
       activity occurs zero or one time, and its presence is the boolean expression
-      ``activity.present``. Each activity names its own ``start`` and ``end`` timepoints.
+      ``activity.present``. Each activity names its own ``start`` and ``end`` timepoints and,
+      as a durative action, lasts strictly more than 0.
     - *Constraints* are boolean expressions over the presence and the timepoints of the
       activities and over constants, for instance ``LE(a.end, b.start)``,
       ``LE(a.end, due)`` or ``Implies(a.present, b.present)``. A constraint is evaluated once
@@ -108,14 +109,15 @@ class PlanningSchedulingProblem(Problem):
         return super().has_name(name) or name in self._activities
 
     def add_activity(
-        self, name: str, duration: int = 0, optional: bool = False
+        self, name: str, duration: int, optional: bool = False
     ) -> Activity:
         """Creates a new activity with the given `name` in the problem.
 
         :param name: Name that uniquely identifies the activity; it must not be used by any
             action, fluent, object, type or other activity of the problem.
-        :param duration: (optional) Fixed duration of the activity. If not set, the duration
-            is 0 (instantaneous activity). It can later be changed on the `Activity` object.
+        :param duration: Fixed duration of the activity, strictly greater than 0. It can later
+            be changed on the `Activity` object, keeping a duration that admits a positive
+            value.
         :param optional: If true, the activity may be absent from the plan; otherwise it
             occurs exactly once.
         :return: The new activity.
@@ -123,6 +125,11 @@ class PlanningSchedulingProblem(Problem):
         if self.has_name(name):
             raise UPProblemDefinitionError(
                 f"Name {name} already defined! Different elements of a problem can have the same name if the environment flag error_used_name is disabled."
+            )
+        if duration <= 0:
+            raise UPProblemDefinitionError(
+                f"Duration {duration} of activity {name} admits no positive value: "
+                "an activity must last strictly more than 0."
             )
         act = Activity(name=name, duration=duration, optional=optional, _env=self._env)
         self._activities[name] = act
