@@ -132,6 +132,7 @@ class PlanKind(Enum):
     STN_PLAN = auto()
     HIERARCHICAL_PLAN = auto()
     SCHEDULE = auto()
+    PLANNING_SCHEDULING_PLAN = auto()
 
 
 class Plan(ABC):

@@ -22,6 +22,10 @@ from unified_planning.plans.stn_plan import STNPlanNode, STNPlan
 from unified_planning.plans.hierarchical_plan import HierarchicalPlan
 from unified_planning.plans.schedule import Schedule
 from unified_planning.plans.motion_schedule import MotionSchedule
+from unified_planning.plans.planning_scheduling_plan import (
+    ActivityInstance,
+    PlanningSchedulingPlan,
+)
 
 __all__ = [
     "Plan",
@@ -37,4 +41,6 @@ __all__ = [
     "HierarchicalPlan",
     "Schedule",
     "MotionSchedule",
+    "ActivityInstance",
+    "PlanningSchedulingPlan",
 ]

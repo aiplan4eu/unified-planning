@@ -13,27 +13,27 @@
 # limitations under the License.
 #
 
-from unified_planning.exceptions import UPProblemDefinitionError
+from fractions import Fraction
+
+from unified_planning.environment import Environment
+from unified_planning.exceptions import UPProblemDefinitionError, UPUsageError
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
+from unified_planning.plans import (
+    ActivityInstance,
+    PlanKind,
+    PlanningSchedulingPlan,
+    TimeTriggeredPlan,
+)
 from unified_planning.shortcuts import *
 from unified_planning.test import unittest_TestCase, main
+from unified_planning.test.examples.planning_scheduling import examples
 
 
 def _two_activities():
-    """A problem with one action, a mandatory activity `a` and an optional activity `b`
-    sharing a unary resource."""
-    pb = PlanningSchedulingProblem("two_activities")
-    on = pb.add_fluent("on", BoolType(), default_initial_value=False)
-    switch = InstantaneousAction("switch")
-    switch.add_effect(on, True)
-    pb.add_action(switch)
-    pb.add_goal(on)
-    line = pb.add_resource("line", 1)
-    a = pb.add_activity("a", duration=4)
-    b = pb.add_activity("b", duration=4, optional=True)
-    a.uses(line)
-    b.uses(line)
-    return pb, a, b
+    """The `two_activities` example, with its activities `a` and `b`."""
+    pb = examples.two_activities().problem
+    assert isinstance(pb, PlanningSchedulingProblem)
+    return pb, pb.get_activity("a"), pb.get_activity("b")
 
 
 class TestPlanningSchedulingProblem(unittest_TestCase):
@@ -173,6 +173,75 @@ class TestPlanningSchedulingProblem(unittest_TestCase):
         third = build(False)
         third.add_constraint(LE(third.get_activity("a").end, 50), scope=[])
         self.assertNotEqual(first, third)
+
+
+class TestPlanningSchedulingPlan(unittest_TestCase):
+    def test_plan(self):
+        test_case = examples.two_activities()
+        pb = test_case.problem
+        assert isinstance(pb, PlanningSchedulingProblem)
+        a_then_b, only_a = test_case.valid_plans
+        assert isinstance(a_then_b, PlanningSchedulingPlan)
+        self.assertEqual(a_then_b.kind, PlanKind.PLANNING_SCHEDULING_PLAN)
+        self.assertEqual(len(a_then_b.timed_instances), 3)
+        self.assertEqual(
+            [ai.action.name for _, ai, _ in a_then_b.timed_actions], ["switch"]
+        )
+        a, b = pb.get_activity("a"), pb.get_activity("b")
+        self.assertEqual(
+            [(s, i.activity, d) for s, i, d in a_then_b.timed_activities],
+            [(Fraction(0), a, Fraction(4)), (Fraction(4), b, Fraction(4))],
+        )
+        self.assertEqual(
+            str(a_then_b),
+            "PlanningSchedulingPlan:\n    0.0: switch\n    0.0: a [4.0]\n    4.0: b [4.0]",
+        )
+
+    def test_equality(self):
+        a_then_b, only_a = examples.two_activities().valid_plans
+        same = examples.two_activities().valid_plans[0]
+        self.assertEqual(a_then_b, same)
+        self.assertEqual(hash(a_then_b), hash(same))
+        self.assertNotEqual(a_then_b, only_a)
+        assert isinstance(a_then_b, PlanningSchedulingPlan)
+        self.assertNotEqual(
+            a_then_b, TimeTriggeredPlan(a_then_b.timed_actions, a_then_b.environment)
+        )
+
+    def test_replace_action_instances(self):
+        a_then_b = examples.two_activities().valid_plans[0]
+        assert isinstance(a_then_b, PlanningSchedulingPlan)
+        no_actions = a_then_b.replace_action_instances(lambda ai: None)
+        assert isinstance(no_actions, PlanningSchedulingPlan)
+        self.assertEqual(no_actions.timed_actions, [])
+        self.assertEqual(no_actions.timed_activities, a_then_b.timed_activities)
+
+    def test_convert_to(self):
+        test_case = examples.two_activities()
+        pb, plan = test_case.problem, test_case.valid_plans[0]
+        self.assertIs(plan.convert_to(PlanKind.PLANNING_SCHEDULING_PLAN, pb), plan)
+        with self.assertRaises(UPUsageError):
+            plan.convert_to(PlanKind.TIME_TRIGGERED_PLAN, pb)
+
+    def test_errors(self):
+        pb, a, b = _two_activities()
+        # an activity needs a duration
+        with self.assertRaises(UPUsageError):
+            PlanningSchedulingPlan([(Fraction(0), ActivityInstance(a), None)])
+        # instances from another environment
+        other = PlanningSchedulingProblem("other", Environment())
+        c = other.add_activity("c", duration=1)
+        with self.assertRaises(UPUsageError):
+            PlanningSchedulingPlan(
+                [
+                    (Fraction(0), ActivityInstance(a), Fraction(4)),
+                    (Fraction(0), ActivityInstance(c), Fraction(1)),
+                ]
+            )
+        # activities with parameters are not supported yet
+        b.add_parameter("x", BoolType())
+        with self.assertRaises(UPUsageError):
+            ActivityInstance(b)
 
 
 if __name__ == "__main__":
