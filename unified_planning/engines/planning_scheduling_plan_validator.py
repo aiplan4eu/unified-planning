@@ -21,6 +21,7 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple, cast
 import unified_planning as up
 import unified_planning.engines as engines
 import unified_planning.engines.mixins as mixins
+from unified_planning.engines.compilers.utils import activity_to_durative_action
 from unified_planning.engines.plan_validator import TimeTriggeredPlanValidator
 from unified_planning.engines.results import (
     FailedValidationReason,
@@ -41,19 +42,14 @@ from unified_planning.model import (
     FNode,
     Problem,
     ProblemKind,
-    TimeInterval,
-    Timepoint,
     TimepointKind,
-    Timing,
 )
 from unified_planning.model.fluent import get_all_fluent_exp
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
-from unified_planning.model.scheduling import Activity
 from unified_planning.model.types import _RealType
 from unified_planning.model.walkers.identitydag import IdentityDagWalker
 from unified_planning.plans import (
     ActionInstance,
-    ActivityInstance,
     Plan,
     PlanKind,
     PlanningSchedulingPlan,
@@ -295,7 +291,7 @@ def _as_temporal_problem(
         if isinstance(instance, ActionInstance):
             timed_actions.append((start, instance, duration))
         else:
-            action = _activity_to_action(instance.activity)
+            action = activity_to_durative_action(instance.activity)
             temporal_problem.add_action(action)
             activity_actions.append(action)
             action_instance = ActionInstance(action)
@@ -317,42 +313,3 @@ def _as_temporal_problem(
         activity_of,
         metric_of,
     )
-
-
-def _activity_to_action(activity: Activity) -> DurativeAction:
-    """Returns a durative action with the name, duration, conditions and effects of the
-    activity, where the timepoints of the activity become the start and end of the action."""
-
-    def own_timing(time: "up.model.expression.TimeExpression") -> Timing:
-        timing = Timing.from_time(time)
-        tp = timing.timepoint
-        if tp.container is None:
-            return timing
-        if tp.container != activity.name:
-            raise UPProblemDefinitionError(
-                f"The activity {activity.name} refers to the timepoint {tp} of another activity."
-            )
-        return Timing(timing.delay, Timepoint(tp.kind))
-
-    action = DurativeAction(activity.name, _env=activity._environment)
-    try:
-        action.set_duration_constraint(activity.duration)
-    except UPProblemDefinitionError as err:
-        raise UPProblemDefinitionError(
-            f"The activity {activity.name} must last strictly more than 0: {err}"
-        ) from err
-    for interval, conditions in activity.conditions.items():
-        new_interval = TimeInterval(
-            own_timing(interval.lower),
-            own_timing(interval.upper),
-            interval.is_left_open(),
-            interval.is_right_open(),
-        )
-        for c in conditions:
-            action.add_condition(new_interval, c)
-    for timing, effects in activity.effects.items():
-        for e in effects:
-            action._add_effect_instance(own_timing(timing), e.clone())
-    for timing, simulated_effect in activity.simulated_effects.items():
-        action.set_simulated_effect(own_timing(timing), simulated_effect)
-    return action

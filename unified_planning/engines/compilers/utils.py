@@ -48,7 +48,10 @@ from unified_planning.model import (
     Oversubscription,
     TemporalOversubscription,
     AbstractProblem,
+    Timepoint,
+    Timing,
 )
+from unified_planning.model.scheduling import Activity
 from unified_planning.plans import ActionInstance
 from typing import (
     Callable,
@@ -726,3 +729,50 @@ def split_all_ands(exp_list: List[FNode]) -> List[FNode]:
                 end_list.append(exp)
         start_list = temp_list
     return end_list
+
+
+def activity_to_durative_action(activity: Activity) -> DurativeAction:
+    """
+    Returns a durative action with the name, duration, conditions and effects of the
+    given activity, where the timepoints of the activity become the start and the end of
+    the action.
+
+    :param activity: The parameterless activity to convert.
+    :return: The new durative action, in the environment of the activity.
+    :raises UPProblemDefinitionError: If the activity refers to the timepoints of another
+        activity, or if its duration admits no value strictly greater than 0.
+    """
+
+    def own_timing(time: "up.model.expression.TimeExpression") -> Timing:
+        timing = Timing.from_time(time)
+        tp = timing.timepoint
+        if tp.container is None:
+            return timing
+        if tp.container != activity.name:
+            raise UPProblemDefinitionError(
+                f"The activity {activity.name} refers to the timepoint {tp} of another activity."
+            )
+        return Timing(timing.delay, Timepoint(tp.kind))
+
+    action = DurativeAction(activity.name, _env=activity._environment)
+    try:
+        action.set_duration_constraint(activity.duration)
+    except UPProblemDefinitionError as err:
+        raise UPProblemDefinitionError(
+            f"The activity {activity.name} must last strictly more than 0: {err}"
+        ) from err
+    for interval, conditions in activity.conditions.items():
+        new_interval = TimeInterval(
+            own_timing(interval.lower),
+            own_timing(interval.upper),
+            interval.is_left_open(),
+            interval.is_right_open(),
+        )
+        for c in conditions:
+            action.add_condition(new_interval, c)
+    for timing, effects in activity.effects.items():
+        for e in effects:
+            action._add_effect_instance(own_timing(timing), e.clone())
+    for timing, simulated_effect in activity.simulated_effects.items():
+        action.set_simulated_effect(own_timing(timing), simulated_effect)
+    return action
