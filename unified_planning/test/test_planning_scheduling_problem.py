@@ -14,11 +14,19 @@
 #
 
 from fractions import Fraction
+from typing import List
 
+from unified_planning.engines import (
+    FailedValidationReason,
+    PlanningSchedulingPlanValidator,
+    ValidationResult,
+    ValidationResultStatus,
+)
 from unified_planning.environment import Environment
 from unified_planning.exceptions import UPProblemDefinitionError, UPUsageError
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
 from unified_planning.plans import (
+    ActionInstance,
     ActivityInstance,
     PlanKind,
     PlanningSchedulingPlan,
@@ -249,6 +257,160 @@ class TestPlanningSchedulingPlan(unittest_TestCase):
         b.add_parameter("x", BoolType())
         with self.assertRaises(UPUsageError):
             ActivityInstance(b)
+
+
+class TestPlanningSchedulingPlanValidator(unittest_TestCase):
+    def _validate(self, pb, plan) -> ValidationResult:
+        return PlanningSchedulingPlanValidator().validate(pb, plan)
+
+    def _activity_plan(self, pb, *entries):
+        """A plan with the action switch at 0 and the given (start, name, duration)."""
+        timeline: List = [(Fraction(0), ActionInstance(pb.action("switch")), None)]
+        for start, name, duration in entries:
+            timeline.append(
+                (
+                    Fraction(start),
+                    ActivityInstance(pb.get_activity(name)),
+                    Fraction(duration),
+                )
+            )
+        return PlanningSchedulingPlan(timeline)
+
+    def test_example_plans(self):
+        test_case = examples.two_activities()
+        for plan in test_case.valid_plans:
+            self.assertEqual(
+                self._validate(test_case.problem, plan).status,
+                ValidationResultStatus.VALID,
+            )
+        reasons = [
+            self._validate(test_case.problem, plan).reason
+            for plan in test_case.invalid_plans
+        ]
+        self.assertEqual(
+            reasons,
+            [
+                # line below 0: a violated state invariant, which the time-triggered
+                # validator reports as unsatisfied goals
+                FailedValidationReason.UNSATISFIED_GOALS,
+                FailedValidationReason.UNSATISFIED_CONSTRAINTS,  # a missing
+                FailedValidationReason.UNSATISFIED_CONSTRAINTS,  # a twice
+                FailedValidationReason.INAPPLICABLE_ACTION,  # a lasts 3
+                FailedValidationReason.UNSATISFIED_GOALS,
+            ],
+        )
+
+    def test_activity_not_applicable(self):
+        test_case = examples.two_activities()
+        wrong_duration = test_case.invalid_plans[3]
+        result = self._validate(test_case.problem, wrong_duration)
+        # the activity has no ActionInstance in the plan
+        self.assertIsNone(result.inapplicable_action)
+        assert result.log_messages is not None
+        self.assertIn("activity a", result.log_messages[-1].message)
+        self.assertEqual(result.engine_name, "planning_scheduling_plan_validator")
+
+    def test_constraints(self):
+        pb, a, b = _two_activities()
+        due = pb.add_fluent("due", IntType(), default_initial_value=10)
+        pb.add_constraint(LE(a.end, b.start))
+        pb.add_constraint(LE(b.end, due))
+        valid = self._activity_plan(pb, (0, "a", 4), (5, "b", 4))
+        self.assertEqual(self._validate(pb, valid).status, ValidationResultStatus.VALID)
+        # projection: without b, both constraints are vacuous
+        self.assertEqual(
+            self._validate(pb, self._activity_plan(pb, (0, "a", 4))).status,
+            ValidationResultStatus.VALID,
+        )
+        for invalid in (
+            self._activity_plan(pb, (4, "a", 4), (0, "b", 4)),  # b before a
+            self._activity_plan(pb, (0, "a", 4), (7, "b", 4)),  # b ends after due
+        ):
+            result = self._validate(pb, invalid)
+            self.assertEqual(result.status, ValidationResultStatus.INVALID)
+            self.assertEqual(
+                result.reason, FailedValidationReason.UNSATISFIED_CONSTRAINTS
+            )
+
+    def test_presence_constraints(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(b.present)
+        result = self._validate(pb, self._activity_plan(pb, (0, "a", 4)))
+        self.assertEqual(result.reason, FailedValidationReason.UNSATISFIED_CONSTRAINTS)
+
+    def test_activity_constraints(self):
+        pb, a, b = _two_activities()
+        b.add_deadline(6)
+        valid = self._activity_plan(pb, (2, "b", 4), (6, "a", 4))
+        self.assertEqual(self._validate(pb, valid).status, ValidationResultStatus.VALID)
+        late = self._activity_plan(pb, (0, "a", 4), (4, "b", 4))
+        self.assertEqual(
+            self._validate(pb, late).reason,
+            FailedValidationReason.UNSATISFIED_CONSTRAINTS,
+        )
+
+    def test_metrics(self):
+        test_case = examples.two_activities()
+        pb = test_case.problem.clone()
+        pb.add_quality_metric(MinimizeMakespan())
+        a_then_b = test_case.valid_plans[0]
+        makespan = pb.quality_metrics[0]
+        evaluations = self._validate(pb, a_then_b).metric_evaluations
+        self.assertEqual(evaluations, {makespan: 8})
+
+    def test_action_costs(self):
+        test_case = examples.two_activities()
+        a_then_b = test_case.valid_plans[0]
+        for default, expected in ((None, 3), (5, 3)):
+            pb = test_case.problem.clone()
+            switch = pb.action("switch")
+            costs = MinimizeActionCosts({switch: 3}, default=default)
+            pb.add_quality_metric(costs)
+            result = self._validate(pb, a_then_b)
+            self.assertEqual(result.status, ValidationResultStatus.VALID)
+            # activities are not actions and cost nothing, even with a default cost;
+            # the evaluation refers to the metric of the problem
+            self.assertEqual(result.metric_evaluations, {costs: expected})
+
+    def test_factory(self):
+        test_case = examples.two_activities()
+        plan = test_case.valid_plans[0]
+        with PlanValidator(
+            problem_kind=test_case.problem.kind, plan_kind=plan.kind
+        ) as validator:
+            self.assertEqual(validator.name, "planning_scheduling_plan_validator")
+            self.assertTrue(validator.validate(test_case.problem, plan))
+
+    def test_errors(self):
+        pb, a, b = _two_activities()
+        # a constraint over a fluent that changes
+        on = pb.fluent("on")
+        pb.add_constraint(Implies(on, LE(a.end, 10)))
+        with self.assertRaises(UPProblemDefinitionError):
+            self._validate(pb, self._activity_plan(pb, (0, "a", 4)))
+
+        pb, a, b = _two_activities()
+        # an activity of another problem
+        other = PlanningSchedulingProblem("other")
+        c = other.add_activity("c", duration=1)
+        plan = PlanningSchedulingPlan([(Fraction(0), ActivityInstance(c), Fraction(1))])
+        with self.assertRaises(UPUsageError):
+            self._validate(pb, plan)
+
+        # a duration changed to 0 on the activity is rejected at validation
+        pb, a, b = _two_activities()
+        b.set_fixed_duration(0)
+        plan = self._activity_plan(pb, (0, "a", 4), (5, "b", 0))
+        with self.assertRaises(UPProblemDefinitionError):
+            self._validate(pb, plan)
+
+        # an activity lasting 0 in a plan is not applicable
+        pb, a, b = _two_activities()
+        b.set_duration_bounds(0, 4)
+        plan = self._activity_plan(pb, (0, "a", 4), (5, "b", 0))
+        self.assertEqual(
+            self._validate(pb, plan).reason, FailedValidationReason.INAPPLICABLE_ACTION
+        )
 
 
 if __name__ == "__main__":

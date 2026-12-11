@@ -74,6 +74,10 @@ DEFAULT_ENGINES = {
         "unified_planning.engines.plan_validator",
         "TimeTriggeredPlanValidator",
     ),
+    "up_planning_scheduling_validator": (
+        "unified_planning.engines.planning_scheduling_plan_validator",
+        "PlanningSchedulingPlanValidator",
+    ),
     "sequential_simulator": (
         "unified_planning.engines.sequential_simulator",
         "UPSequentialSimulator",
@@ -180,6 +184,7 @@ DEFAULT_ENGINES_PREFERENCE_LIST = [
     "sequential_plan_validator",
     "sequential_simulator",
     "up_time_triggered_validator",
+    "up_planning_scheduling_validator",
     "up_bounded_types_remover",
     "up_conditional_effects_remover",
     "up_interpreted_functions_remover",

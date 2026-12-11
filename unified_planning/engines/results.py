@@ -52,6 +52,7 @@ class FailedValidationReason(Enum):
     INAPPLICABLE_ACTION = auto()
     UNSATISFIED_GOALS = auto()
     MUTEX_CONFLICT = auto()
+    UNSATISFIED_CONSTRAINTS = auto()
 
 
 class PlanGenerationResultStatus(Enum):

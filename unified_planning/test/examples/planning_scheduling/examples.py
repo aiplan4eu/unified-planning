@@ -14,11 +14,13 @@
 #
 
 from fractions import Fraction
+from typing import List
 
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
 from unified_planning.plans import (
     ActionInstance,
     ActivityInstance,
+    Plan,
     PlanningSchedulingPlan,
 )
 from unified_planning.shortcuts import *
@@ -54,4 +56,38 @@ def two_activities() -> TestCase:
             (Fraction(2), ActivityInstance(a), Fraction(4)),
         ]
     )
-    return TestCase(problem=pb, solvable=True, valid_plans=[a_then_b, only_a])
+    switch_at_0 = (Fraction(0), ActionInstance(switch), None)
+    invalid_plans: List[Plan] = [
+        # a and b overlap on the unary line
+        PlanningSchedulingPlan(
+            [
+                switch_at_0,
+                (Fraction(0), ActivityInstance(a), Fraction(4)),
+                (Fraction(2), ActivityInstance(b), Fraction(4)),
+            ]
+        ),
+        # the mandatory a is missing
+        PlanningSchedulingPlan(
+            [switch_at_0, (Fraction(0), ActivityInstance(b), Fraction(4))]
+        ),
+        # a occurs twice
+        PlanningSchedulingPlan(
+            [
+                switch_at_0,
+                (Fraction(0), ActivityInstance(a), Fraction(4)),
+                (Fraction(4), ActivityInstance(a), Fraction(4)),
+            ]
+        ),
+        # a does not last 4
+        PlanningSchedulingPlan(
+            [switch_at_0, (Fraction(0), ActivityInstance(a), Fraction(3))]
+        ),
+        # the goal is not reached
+        PlanningSchedulingPlan([(Fraction(0), ActivityInstance(a), Fraction(4))]),
+    ]
+    return TestCase(
+        problem=pb,
+        solvable=True,
+        valid_plans=[a_then_b, only_a],
+        invalid_plans=invalid_plans,
+    )
