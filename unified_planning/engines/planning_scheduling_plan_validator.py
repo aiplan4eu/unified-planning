@@ -67,13 +67,16 @@ class PlanningSchedulingPlanValidator(engines.engine.Engine, mixins.PlanValidato
     The plan is valid iff:
 
     1. each activity occurs at most once, and each mandatory activity occurs;
-    2. every constraint whose scope holds is satisfied, where presences and timepoints take
+    2. if the problem has an epsilon, any two events of the plan at different times are at
+       least epsilon apart; the events are the starts and ends of the actions and the
+       activities, their intermediate timings, the timed effects and goals, and time 0;
+    3. every constraint whose scope holds is satisfied, where presences and timepoints take
        their values from the plan and static fluents their initial values;
-    3. the actions and the activities, as durative actions, form a valid time-triggered plan:
+    4. the actions and the activities, as durative actions, form a valid time-triggered plan:
        conditions, effects, durations, goals and the bounds of bounded numeric fluents (which
        makes the uses of resources respect their capacity).
 
-    The third check is delegated to the :class:`TimeTriggeredPlanValidator`. As in the
+    The last check is delegated to the :class:`TimeTriggeredPlanValidator`. As in the
     problem, an activity must last strictly more than 0: a problem whose activity duration was
     changed to one that admits no positive value is rejected.
     """
@@ -134,7 +137,19 @@ class PlanningSchedulingPlanValidator(engines.engine.Engine, mixins.PlanValidato
                     f"The mandatory activity {act.name} does not occur in the plan."
                 )
 
-        # 2. constraints
+        # 2. epsilon separation, on the problem and the plan where activities are durative
+        # actions
+        temporal = _as_temporal_problem(problem, plan)
+        epsilon = problem.epsilon
+        if epsilon is not None:
+            gap = temporal.plan.extract_epsilon(temporal.problem)
+            if gap is not None and gap < epsilon:
+                return self._invalid(
+                    f"Two events of the plan are {gap} apart, less than the epsilon "
+                    f"{epsilon}."
+                )
+
+        # 3. constraints
         plan_end = max(
             (s + (d if d is not None else 0) for s, _, d in plan.timed_instances),
             default=Fraction(0),
@@ -146,8 +161,7 @@ class PlanningSchedulingPlanValidator(engines.engine.Engine, mixins.PlanValidato
             ):
                 return self._invalid(f"The constraint {constraint} is violated.")
 
-        # 3. states, on the problem and the plan where activities are durative actions
-        temporal = _as_temporal_problem(problem, plan)
+        # 4. states
         result = TimeTriggeredPlanValidator(environment=self._env).validate(
             temporal.problem, temporal.plan
         )

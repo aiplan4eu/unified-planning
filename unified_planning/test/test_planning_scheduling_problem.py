@@ -300,6 +300,19 @@ class TestPlanningSchedulingPlanValidator(unittest_TestCase):
             ],
         )
 
+    def test_epsilon(self):
+        pb, a, b = _two_activities()
+        close = self._activity_plan(pb, (Fraction(1, 2), "a", 4))
+        self.assertTrue(self._validate(pb, close))  # no epsilon, no separation
+        pb.epsilon = 1
+        result = self._validate(pb, close)
+        self.assertEqual(result.status, ValidationResultStatus.INVALID)
+        self.assertEqual(result.reason, FailedValidationReason.UNSATISFIED_CONSTRAINTS)
+        self.assertTrue(self._validate(pb, self._activity_plan(pb, (1, "a", 4))))
+        # events at the same instant are not separated
+        simultaneous = self._activity_plan(pb, (0, "a", 4), (4, "b", 4))
+        self.assertTrue(self._validate(pb, simultaneous))
+
     def test_activity_not_applicable(self):
         test_case = examples.two_activities()
         wrong_duration = test_case.invalid_plans[3]
