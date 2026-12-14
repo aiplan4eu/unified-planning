@@ -207,6 +207,8 @@ The “Compiler” OM defines a transformation of an `AbstractProblem` into anot
 +---------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 | CONFORMANT_TO_CLASSICAL         | Rewrites a conformant problem with initial-state uncertainty into an equivalent classical planning problem with no uncertainty.                                       |
 +---------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| ACTIVITIES_REMOVING             | Rewrites a planning and scheduling problem into a temporal problem with no activities. The compiled problem has fewer solutions than the original one.                |
++---------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
 
 Also the ``Compiler`` OM can be used either by specifying a certain engine by name or by letting the UP to pick a suitable implementation; in addition, the user has to specify the ``compilation_kind`` to indicate which kind of transformation is needed.

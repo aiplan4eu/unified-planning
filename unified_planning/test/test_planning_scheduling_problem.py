@@ -17,13 +17,21 @@ from fractions import Fraction
 from typing import List
 
 from unified_planning.engines import (
+    CompilationKind,
+    CompilerResult,
     FailedValidationReason,
     PlanningSchedulingPlanValidator,
+    TimeTriggeredPlanValidator,
     ValidationResult,
     ValidationResultStatus,
 )
+from unified_planning.engines.compilers import ActivitiesRemover
 from unified_planning.environment import Environment
-from unified_planning.exceptions import UPProblemDefinitionError, UPUsageError
+from unified_planning.exceptions import (
+    UPProblemDefinitionError,
+    UPUnsupportedProblemTypeError,
+    UPUsageError,
+)
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
 from unified_planning.plans import (
     ActionInstance,
@@ -424,6 +432,352 @@ class TestPlanningSchedulingPlanValidator(unittest_TestCase):
         self.assertEqual(
             self._validate(pb, plan).reason, FailedValidationReason.INAPPLICABLE_ACTION
         )
+
+
+class TestActivitiesRemover(unittest_TestCase):
+    def _compile(self, pb) -> CompilerResult:
+        with Compiler(
+            compilation_kind=CompilationKind.ACTIVITIES_REMOVING, problem_kind=pb.kind
+        ) as compiler:
+            return compiler.compile(pb)
+
+    def _check(self, pb, entries, expected, original=None):
+        """Builds the plan of the compiled problem with the action switch at 0 and the
+        given (start, name, duration) of the actions of the activities and of the timers,
+        and checks that the TimeTriggeredPlanValidator gives the `expected` verdict on it,
+        and our validator the `original` one (by default, the same) on the plan mapped
+        back, which has no timers."""
+        res = self._compile(pb)
+        compiled = res.problem
+        assert isinstance(compiled, Problem)
+        timeline: List = [
+            (Fraction(0), ActionInstance(compiled.action("switch")), None)
+        ]
+        for start, name, duration in entries:
+            timeline.append(
+                (
+                    Fraction(start),
+                    ActionInstance(compiled.action(name)),
+                    Fraction(duration),
+                )
+            )
+        plan = TimeTriggeredPlan(sorted(timeline, key=lambda e: e[0]))
+        if pb.epsilon is not None:
+            # the TimeTriggeredPlanValidator ignores the epsilon: the plans must respect it
+            gap = plan.extract_epsilon(compiled)
+            self.assertTrue(gap is None or gap >= pb.epsilon)
+        compiled_valid = bool(TimeTriggeredPlanValidator().validate(compiled, plan))
+        self.assertEqual(compiled_valid, expected)
+        assert res.plan_back_conversion is not None
+        back = res.plan_back_conversion(plan)
+        assert isinstance(back, PlanningSchedulingPlan)
+        activities = [e for e in entries if pb.has_activity(e[1])]
+        self.assertEqual(len(back.timed_instances), len(activities) + 1)
+        original_valid = bool(PlanningSchedulingPlanValidator().validate(pb, back))
+        self.assertEqual(original_valid, expected if original is None else original)
+
+    def test_kind(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(And(LE(a.end + 1, b.start), LE(b.end, a.start + 12)))
+        compiled = self._compile(pb).problem
+        assert compiled is not None
+        kind = compiled.kind
+        self.assertTrue(kind.has_action_based())
+        self.assertFalse(kind.has_intermediate_conditions_and_effects())
+        self.assertFalse(kind.has_planning_scheduling())
+        self.assertFalse(kind.has_optional_activities())
+        self.assertFalse(kind.has_scoped_constraints())
+        resulting = ActivitiesRemover.resulting_problem_kind(pb.kind)
+        self.assertTrue(kind <= resulting)
+
+    def test_example_plans(self):
+        test_case = examples.two_activities()
+        res = self._compile(test_case.problem)
+        compiled = res.problem
+        assert isinstance(compiled, Problem)
+        assert res.plan_back_conversion is not None
+        for plan in test_case.valid_plans:
+            assert isinstance(plan, PlanningSchedulingPlan)
+            compiled_plan = TimeTriggeredPlan(
+                [
+                    (
+                        start,
+                        ActionInstance(compiled.action(instance.activity.name))
+                        if isinstance(instance, ActivityInstance)
+                        else instance,
+                        duration,
+                    )
+                    for start, instance, duration in plan.timed_instances
+                ]
+            )
+            self.assertTrue(
+                TimeTriggeredPlanValidator().validate(compiled, compiled_plan)
+            )
+            self.assertEqual(res.plan_back_conversion(compiled_plan), plan)
+
+    def test_at_most_once_and_mandatory(self):
+        pb, a, b = _two_activities()
+        self._check(pb, [(0, "a", 4)], True)
+        self._check(pb, [(0, "a", 4), (5, "a", 4)], False)
+        self._check(pb, [(0, "b", 4)], False)
+
+    def test_presence_constraints(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(b.present)
+        self._check(pb, [(0, "a", 4)], False)
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], True)
+
+    def test_lower_bound(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end, b.start))
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], True)
+        self._check(pb, [(5, "a", 4), (0, "b", 4)], False)
+        # a non-strict lower bound is enforced as a strict one
+        self._check(pb, [(0, "a", 4), (4, "b", 4)], False, original=True)
+
+    def test_lower_bound_from_an_optional_activity(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(b.end, a.start))
+        self._check(pb, [(0, "b", 4), (5, "a", 4)], True)
+        self._check(pb, [(0, "a", 4)], True)
+        # b may not start after a
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], False)
+        # nor at the same instant
+        self._check(pb, [(0, "a", 4), (0, "b", 4)], False)
+
+    def test_window(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(And(LE(a.start + 5, b.start), LE(b.end, a.start + 14)))
+        # wait_1 lasts 5 from after a's start; deadline_2 lasts at most 14 from before
+        # a's start, and ends after b's end
+        timers = [(1, "deadline_2", 14), (3, "wait_1", 5)]
+        self._check(pb, [(2, "a", 4), (9, "b", 4)] + timers, True)
+        self._check(pb, [(2, "a", 4), (6, "b", 4)] + timers, False)
+        self._check(pb, [(2, "a", 4), (13, "b", 4)] + timers, False)
+        # b's end must come before the end of the timer
+        self._check(pb, [(2, "a", 4), (11, "b", 4)] + timers, False, original=True)
+        late_timers = [(Fraction(3, 2), "deadline_2", 14), (3, "wait_1", 5)]
+        self._check(pb, [(2, "a", 4), (11, "b", 4)] + late_timers, True)
+        # without an epsilon, a deadline from an activity is enforced as a strict one
+        self._check(pb, [(2, "a", 4), (12, "b", 4)] + late_timers, False, True)
+        # the timers are placed with respect to a
+        for misplaced in (
+            [(1, "deadline_2", 14), (2, "wait_1", 5)],
+            [(2, "deadline_2", 14), (3, "wait_1", 5)],
+            [(3, "wait_1", 5)],
+        ):
+            self._check(pb, [(2, "a", 4), (9, "b", 4)] + misplaced, False, True)
+        # the same deadline with a negative offset
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(Minus(b.end, 14), a.start))
+        self._check(pb, [(2, "a", 4), (9, "b", 4), (1, "deadline_1", 14)], True)
+        self._check(pb, [(2, "a", 4), (13, "b", 4), (1, "deadline_1", 14)], False)
+
+    def test_deadline_for_an_optional_activity(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(b.end, a.start + 14))
+        self._check(pb, [(2, "a", 4), (9, "b", 4), (1, "deadline_1", 14)], True)
+        # b absent: the timer may end
+        self._check(pb, [(2, "a", 4), (1, "deadline_1", 14)], True)
+        # b may not start after the timer ended, nor when it ends
+        self._check(pb, [(2, "a", 4), (16, "b", 4), (1, "deadline_1", 14)], False)
+        self._check(pb, [(2, "a", 4), (15, "b", 4), (1, "deadline_1", 14)], False)
+        # the timer starts before a, so a cannot start at time 0
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], False, original=True)
+
+    def test_strict_deadline(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LT(b.end, a.start + 14))
+        timer = [(Fraction(3, 2), "deadline_1", 14)]
+        self._check(pb, [(2, "a", 4), (11, "b", 4)] + timer, True)
+        self._check(pb, [(2, "a", 4), (12, "b", 4)] + timer, False)
+
+    def test_offset_from_the_end(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end + 3, b.start))
+        self._check(pb, [(0, "a", 4), (5, "wait_1", 3), (9, "b", 4)], True)
+        self._check(pb, [(0, "a", 4), (3, "wait_1", 3), (7, "b", 4)], False, True)
+        self._check(pb, [(0, "a", 4), (5, "wait_1", 3), (6, "b", 4)], False)
+
+    def test_duration_interval(self):
+        pb, a, b = _two_activities()
+        a.set_duration_bounds(10, 15)
+        b.set_duration_bounds(10, 15)
+        pb.add_constraint(LE(a.start + 12, b.start))
+        pb.add_constraint(LE(a.end, a.start + 12))  # a lasts at most 12
+        pb.add_constraint(LE(a.end + 1, b.end))
+        timers = [(2, "wait_1", 12), (0, "deadline_2", 12), (14, "wait_3", 1)]
+        self._check(pb, [(1, "a", 10), (15, "b", 10)] + timers, True)
+        self._check(pb, [(1, "a", 12), (15, "b", 10)] + timers, False, True)
+        self._check(pb, [(1, "a", 13), (15, "b", 10)] + timers, False)
+
+    def test_global_timepoints(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.start, GlobalStartTiming()))  # a starts at 0
+        self._check(pb, [(0, "a", 4)], True)
+        self._check(pb, [(1, "a", 4)], False)
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(b.start + 1, GlobalStartTiming()))  # b cannot occur
+        self._check(pb, [(0, "a", 4)], True)
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], False)
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end, GlobalEndTiming()))  # always true
+        self._check(pb, [(0, "a", 4)], True)
+
+    def test_scope_with_a_static_fluent(self):
+        for initial, enforced in ((True, True), (False, False)):
+            pb, a, b = _two_activities()
+            allowed = pb.add_fluent(
+                "allowed", BoolType(), default_initial_value=initial
+            )
+            pb.add_constraint(LE(a.end + 1, b.start), scope=[allowed])
+            self._check(pb, [(0, "a", 4), (4, "b", 4)], not enforced)
+            # a false scope drops the constraint, and with it the timer
+            timer = [(5, "wait_1", 1)] if enforced else []
+            self._check(pb, [(0, "a", 4), (7, "b", 4)] + timer, True)
+
+    def test_release_dates_and_deadlines(self):
+        pb, a, b = _two_activities()
+        a.add_release_date(2)
+        b.add_deadline(12)
+        self._check(pb, [(3, "a", 4)], True)
+        self._check(pb, [(1, "a", 4)], False)
+        self._check(pb, [(2, "a", 4)], False, original=True)
+        self._check(pb, [(3, "a", 4), (8, "b", 4)], True)  # the deadline is exact
+        self._check(pb, [(3, "a", 4), (9, "b", 4)], False)
+
+    def _with_epsilon(self, constraint):
+        """The two-activity problem with an epsilon of 1 and the given constraint."""
+        pb, a, b = _two_activities()
+        pb.epsilon = 1
+        pb.add_constraint(constraint(a, b))
+        return pb
+
+    def test_epsilon_lower_bounds(self):
+        # k = 0: a timer from b's start, so that a may end when b starts
+        pb = self._with_epsilon(lambda a, b: LE(a.end, b.start))
+        self._check(pb, [(0, "a", 4), (4, "b", 4), (3, "deadline_1", 2)], True)
+        self._check(pb, [(5, "a", 4), (0, "b", 4)], False)
+        # from an optional activity
+        pb = self._with_epsilon(lambda a, b: LE(b.end, a.start))
+        self._check(pb, [(2, "a", 4), (1, "deadline_1", 2)], True)
+        self._check(pb, [(0, "b", 4), (4, "a", 4), (3, "deadline_1", 2)], True)
+        self._check(pb, [(2, "a", 4), (7, "b", 4), (1, "deadline_1", 2)], False)
+        # k = epsilon: a flag at a's end
+        pb = self._with_epsilon(lambda a, b: LE(a.end + 1, b.start))
+        self._check(pb, [(0, "a", 4), (5, "b", 4)], True)
+        self._check(pb, [(0, "a", 4), (4, "b", 4)], False)
+        # k >= 3 epsilon: a timer of k - 2 epsilon
+        pb = self._with_epsilon(lambda a, b: LE(a.start + 5, b.start))
+        self._check(pb, [(0, "a", 4), (1, "wait_1", 3), (5, "b", 4)], True)
+        self._check(pb, [(0, "a", 4), (1, "wait_1", 3), (4, "b", 4)], False)
+        pb = self._with_epsilon(lambda a, b: LT(a.start + 5, b.start))
+        self._check(pb, [(0, "a", 4), (1, "wait_1", 4), (6, "b", 4)], True)
+        self._check(pb, [(0, "a", 4), (1, "wait_1", 3), (5, "b", 4)], False)
+        # epsilon < k < 3 epsilon: a timer of epsilon, which loses the plans with q in
+        # [p + k, p + 3 epsilon)
+        pb = self._with_epsilon(lambda a, b: LE(a.end + 2, b.start))
+        self._check(pb, [(0, "a", 4), (5, "wait_1", 1), (6, "b", 4)], False, True)
+        self._check(pb, [(0, "a", 4), (5, "wait_1", 1), (7, "b", 4)], True)
+
+    def test_epsilon_deadlines(self):
+        pb = self._with_epsilon(lambda a, b: LE(b.end, a.start + 12))
+        timer = [(1, "deadline_1", 14)]
+        self._check(pb, [(2, "a", 4), (10, "b", 4)] + timer, True)
+        self._check(pb, [(2, "a", 4), (11, "b", 4)] + timer, False)
+        pb = self._with_epsilon(lambda a, b: LT(b.end, a.start + 12))
+        self._check(pb, [(2, "a", 4), (9, "b", 4), (1, "deadline_1", 13)], True)
+        self._check(pb, [(2, "a", 4), (10, "b", 4), (1, "deadline_1", 14)], False)
+
+    def test_epsilon_release_dates_and_deadlines(self):
+        pb, a, b = _two_activities()
+        pb.epsilon = 1
+        a.add_release_date(2)
+        b.add_deadline(12)
+        self._check(pb, [(2, "a", 4)], True)
+        self._check(pb, [(1, "a", 4)], False)
+        self._check(pb, [(2, "a", 4), (8, "b", 4)], True)
+        self._check(pb, [(2, "a", 4), (9, "b", 4)], False)
+        # no timed effect less than epsilon after the start of the plan
+        pb, a, b = _two_activities()
+        pb.epsilon = 1
+        a.add_release_date(Fraction(1, 2))
+        compiled = self._compile(pb).problem
+        assert isinstance(compiled, Problem)
+        self.assertEqual([t.delay for t in compiled.timed_effects], [0])
+        self._check(pb, [(1, "a", 4)], True)
+        self._check(pb, [(0, "a", 4)], False)
+        # a strict deadline from the start of the plan
+        pb = self._with_epsilon(lambda a, b: LT(b.end, 12))
+        self._check(pb, [(0, "a", 4), (7, "b", 4)], True)
+        self._check(pb, [(0, "a", 4), (8, "b", 4)], False)
+
+    def test_epsilon_equalities(self):
+        pb = self._with_epsilon(lambda a, b: Equals(a.end, b.start))
+        timers = [(3, "deadline_1", 2), (3, "deadline_2", 2)]
+        self._check(pb, [(0, "a", 4), (4, "b", 4)] + timers, True)
+        self._check(pb, [(0, "a", 4), (5, "b", 4)] + timers, False)
+        self._check(pb, [(0, "a", 4), (3, "deadline_2", 2)], True)  # b is absent
+        pb = self._with_epsilon(lambda a, b: Equals(b.start, a.start + 5))
+        timers = [(1, "deadline_1", 7), (3, "wait_2", 3)]
+        self._check(pb, [(2, "a", 4), (7, "b", 4)] + timers, True)
+        self._check(pb, [(2, "a", 4), (8, "b", 4)] + timers, False)
+
+    def test_metrics(self):
+        test_case = examples.two_activities()
+        pb = test_case.problem.clone()
+        assert isinstance(pb, PlanningSchedulingProblem)
+        pb.add_constraint(LE(pb.get_activity("a").end + 1, pb.get_activity("b").start))
+        switch = pb.action("switch")
+        pb.add_quality_metric(MinimizeActionCosts({switch: 3}, default=5))
+        compiled = self._compile(pb).problem
+        assert isinstance(compiled, Problem)
+        costs = compiled.quality_metrics[0]
+        assert isinstance(costs, MinimizeActionCosts)
+        self.assertEqual(costs.get_action_cost(compiled.action("switch")), Int(3))
+        self.assertEqual(costs.get_action_cost(compiled.action("a")), Int(0))
+        self.assertEqual(costs.get_action_cost(compiled.action("wait_1")), Int(0))
+
+    def test_factory(self):
+        pb, a, b = _two_activities()
+        with Compiler(
+            compilation_kind=CompilationKind.ACTIVITIES_REMOVING, problem_kind=pb.kind
+        ) as compiler:
+            self.assertEqual(compiler.name, "activities_remover")
+
+    def test_unsupported(self):
+        def make(constraint, scope=None):
+            pb, a, b = _two_activities()
+            c = pb.add_activity("c", duration=2, optional=True)
+            pb.add_constraint(constraint(pb, a, b, c), scope=scope and scope(c))
+            return pb
+
+        cases = [
+            lambda pb, a, b, c: Equals(a.end, b.start),  # needs an epsilon
+            lambda pb, a, b, c: Or(LE(a.end, b.start), LE(b.end, a.start)),
+            lambda pb, a, b, c: LT(b.end, 12),  # needs an epsilon
+            lambda pb, a, b, c: LE(a.end + 1, GlobalEndTiming()),
+            lambda pb, a, b, c: LE(GlobalEndTiming(), a.end + 10),
+        ]
+        for case in cases:
+            pb = make(case)
+            with self.assertRaises(UPUnsupportedProblemTypeError):
+                self._compile(pb)
+        # a scope with a third activity
+        pb = make(lambda pb, a, b, c: LE(a.end, b.start), scope=lambda c: [c.present])
+        with self.assertRaises(UPUnsupportedProblemTypeError):
+            self._compile(pb)
+        # an equality with an offset too close to the epsilon
+        pb = make(lambda pb, a, b, c: Equals(b.start, a.start + 2))
+        pb.epsilon = 1
+        with self.assertRaises(UPUnsupportedProblemTypeError):
+            self._compile(pb)
+
+    def test_non_static_fluent(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(Implies(pb.fluent("on"), LE(a.end, 10)))
+        with self.assertRaises(UPProblemDefinitionError):
+            self._compile(pb)
 
 
 if __name__ == "__main__":

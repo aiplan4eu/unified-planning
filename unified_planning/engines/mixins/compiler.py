@@ -46,6 +46,7 @@ class CompilationKind(Enum):
     DURATIVE_ACTIONS_TO_PROCESSES = auto()
     UNDEFINED_INITIAL_NUMERIC_REMOVING = auto()
     CONFORMANT_TO_CLASSICAL = auto()
+    ACTIVITIES_REMOVING = auto()
 
 
 class CompilerMixin(ABC):

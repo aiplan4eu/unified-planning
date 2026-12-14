@@ -37,3 +37,4 @@ from unified_planning.engines.compilers.compilers_pipeline import CompilersPipel
 from unified_planning.engines.compilers.undefined_initial_numeric_remover import (
     UndefinedInitialNumericRemover,
 )
+from unified_planning.engines.compilers.activities_remover import ActivitiesRemover
