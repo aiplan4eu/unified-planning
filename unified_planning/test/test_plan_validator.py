@@ -440,6 +440,32 @@ class TestProblem(unittest_TestCase):
         validation_result = ttv.validate(problem, up.plans.TimeTriggeredPlan([]))
         self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
 
+    def test_state_invariant_checked_on_final_state(self):
+        # the last action pushes x from 3 to 6 at its end, the very end of the plan: the
+        # state it produces must satisfy the invariant x <= 5 as much as any earlier one
+        x = Fluent("x", IntType())
+        inc = DurativeAction("inc")
+        inc.set_fixed_duration(1)
+        inc.add_increase_effect(EndTiming(), x, 3)
+        problem = Problem("final_state_invariant")
+        problem.add_fluent(x, default_initial_value=0)
+        problem.add_action(inc)
+        problem.add_state_invariant(LE(x, 5))
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+
+        one_inc = up.plans.TimeTriggeredPlan([(Fraction(0), inc(), Fraction(1))])
+        validation_result = ttv.validate(problem, one_inc)
+        self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
+
+        two_incs = up.plans.TimeTriggeredPlan(
+            [(Fraction(0), inc(), Fraction(1)), (Fraction(2), inc(), Fraction(1))]
+        )
+        validation_result = ttv.validate(problem, two_incs)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertEqual(
+            validation_result.reason, FailedValidationReason.UNSATISFIED_GOALS
+        )
+
     def _durative_problem_with_duration(self, set_duration):
         done = Fluent("done")
         action = DurativeAction("act")
