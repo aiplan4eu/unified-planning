@@ -14,6 +14,7 @@
 # limitations under the License.
 
 
+import warnings
 import unified_planning
 from unified_planning.shortcuts import *
 from unified_planning.test import unittest_TestCase, main
@@ -25,6 +26,7 @@ from unified_planning.engines import (
     TimeTriggeredPlanValidator,
 )
 from unified_planning.environment import get_environment
+from unified_planning.exceptions import UPProblemDefinitionError
 
 
 class TestProblem(unittest_TestCase):
@@ -465,6 +467,176 @@ class TestProblem(unittest_TestCase):
         self.assertEqual(
             validation_result.reason, FailedValidationReason.UNSATISFIED_GOALS
         )
+
+    def _bounded_counter_problem(self):
+        # x: int[0, 5]; inc adds 3 to x at its end, dec subtracts 3 at its end
+        x = Fluent("x", IntType(0, 5))
+        inc = DurativeAction("inc")
+        inc.set_fixed_duration(1)
+        inc.add_increase_effect(EndTiming(), x, 3)
+        dec = DurativeAction("dec")
+        dec.set_fixed_duration(1)
+        dec.add_decrease_effect(EndTiming(), x, 3)
+        problem = Problem("bounded_counter")
+        problem.add_fluent(x, default_initial_value=0)
+        problem.add_action(inc)
+        problem.add_action(dec)
+        return problem, x, inc, dec
+
+    def test_bounded_type_upper_bound_violated(self):
+        problem, x, inc, _ = self._bounded_counter_problem()
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        first, second = inc(), inc()
+        # x: 0 -> 3 at time 1 -> 6 at time 3, out of int[0, 5]
+        plan = up.plans.TimeTriggeredPlan(
+            [(Fraction(0), first, Fraction(1)), (Fraction(2), second, Fraction(1))]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertEqual(
+            validation_result.reason, FailedValidationReason.INAPPLICABLE_ACTION
+        )
+        self.assertIs(validation_result.inapplicable_action, second)
+        # the trace stops before the out-of-bounds state
+        assert isinstance(validation_result.trace, dict)
+        self.assertEqual(
+            [s.get_value(x()) for s in validation_result.trace.values()],
+            [Int(0), Int(3)],
+        )
+
+    def test_bounded_type_transient_violation(self):
+        # x goes to 6 at time 3 and back to 3 at time 5: the final state is fine, but
+        # the state at time 3 is not
+        problem, _, inc, dec = self._bounded_counter_problem()
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        second = inc()
+        plan = up.plans.TimeTriggeredPlan(
+            [
+                (Fraction(0), inc(), Fraction(1)),
+                (Fraction(2), second, Fraction(1)),
+                (Fraction(4), dec(), Fraction(1)),
+            ]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertIs(validation_result.inapplicable_action, second)
+
+    def test_bounded_type_lower_bound_violated(self):
+        problem, _, _, dec = self._bounded_counter_problem()
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        ai = dec()
+        plan = up.plans.TimeTriggeredPlan([(Fraction(0), ai, Fraction(1))])
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertIs(validation_result.inapplicable_action, ai)
+
+    def test_bounded_type_within_bounds_is_valid(self):
+        # 0 -> 3 -> 0 -> 3, and 5 would be fine too: the bounds are inclusive
+        problem, x, inc, dec = self._bounded_counter_problem()
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        plan = up.plans.TimeTriggeredPlan(
+            [
+                (Fraction(0), inc(), Fraction(1)),
+                (Fraction(2), dec(), Fraction(1)),
+                (Fraction(4), inc(), Fraction(1)),
+            ]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
+        to_5 = DurativeAction("to_5")
+        to_5.set_fixed_duration(1)
+        to_5.add_increase_effect(EndTiming(), x, 2)
+        problem.add_action(to_5)
+        plan = up.plans.TimeTriggeredPlan(
+            [
+                (Fraction(0), inc(), Fraction(1)),
+                (Fraction(2), to_5(), Fraction(1)),
+            ]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
+
+    def test_bounded_type_real_bounds(self):
+        # r: real[0, 1]; two increases of 1/2 reach 1, a third one reaches 3/2
+        r = Fluent("r", RealType(0, 1))
+        half = DurativeAction("half")
+        half.set_fixed_duration(1)
+        half.add_increase_effect(EndTiming(), r, Fraction(1, 2))
+        problem = Problem("bounded_real")
+        problem.add_fluent(r, default_initial_value=0)
+        problem.add_action(half)
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        first, second, third = half(), half(), half()
+        plan = up.plans.TimeTriggeredPlan(
+            [(Fraction(0), first, Fraction(1)), (Fraction(2), second, Fraction(1))]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
+        plan = up.plans.TimeTriggeredPlan(
+            [
+                (Fraction(0), first, Fraction(1)),
+                (Fraction(2), second, Fraction(1)),
+                (Fraction(4), third, Fraction(1)),
+            ]
+        )
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertIs(validation_result.inapplicable_action, third)
+
+    def test_bounded_type_violated_by_timed_effect(self):
+        # no action wrote x: the timed effect at time 5 did, so there is no one to blame
+        problem, x, inc, _ = self._bounded_counter_problem()
+        problem.add_increase_effect(GlobalStartTiming(5), x, 3)
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        plan = up.plans.TimeTriggeredPlan([(Fraction(0), inc(), Fraction(1))])
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertEqual(
+            validation_result.reason, FailedValidationReason.INAPPLICABLE_ACTION
+        )
+        self.assertIsNone(validation_result.inapplicable_action)
+
+    def test_bounded_type_violated_by_simulated_effect(self):
+        problem, x, _, _ = self._bounded_counter_problem()
+        sim = DurativeAction("sim")
+        sim.set_fixed_duration(1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            sim.set_simulated_effect(
+                EndTiming(),
+                SimulatedEffect([x()], lambda problem, state, params: [Int(9)]),
+            )
+        problem.add_action(sim)
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        ai = sim()
+        plan = up.plans.TimeTriggeredPlan([(Fraction(0), ai, Fraction(1))])
+        validation_result = ttv.validate(problem, plan)
+        self.assertEqual(validation_result.status, ValidationResultStatus.INVALID)
+        self.assertIs(validation_result.inapplicable_action, ai)
+
+    def _bounded_default_problem(self):
+        # f(i): int[0, 5] with i in {0, 1}, and a default of 9 that add_fluent accepts
+        f = Fluent("f", IntType(0, 5), i=IntType(0, 1))
+        problem = Problem("bounded_default")
+        problem.add_fluent(f, default_initial_value=9)
+        return problem, f
+
+    def test_bounded_type_violated_by_initial_state(self):
+        # f(1) takes the out-of-bounds default: the problem itself is broken
+        problem, f = self._bounded_default_problem()
+        problem.set_initial_value(f(0), 0)
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        with self.assertRaises(UPProblemDefinitionError):
+            ttv.validate(problem, up.plans.TimeTriggeredPlan([]))
+
+    def test_bounded_type_unused_default_out_of_bounds(self):
+        # every grounding of f is set explicitly: the bad default is never used
+        problem, f = self._bounded_default_problem()
+        problem.set_initial_value(f(0), 0)
+        problem.set_initial_value(f(1), 5)
+        ttv = TimeTriggeredPlanValidator(environment=get_environment())
+        validation_result = ttv.validate(problem, up.plans.TimeTriggeredPlan([]))
+        self.assertEqual(validation_result.status, ValidationResultStatus.VALID)
 
     def _durative_problem_with_duration(self, set_duration):
         done = Fluent("done")
