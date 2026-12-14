@@ -40,6 +40,8 @@ from unified_planning.model.fnode import FNode
 from unified_planning.model.metrics import PlanQualityMetric, MinimizeActionCosts
 from unified_planning.model.state import UPState
 from unified_planning.model.timing import TimeInterval, TimepointKind, Timing
+from unified_planning.model.fluent import get_all_fluent_exp
+from unified_planning.model.types import Type, _RealType
 from unified_planning.model import (
     AbstractProblem,
     Problem,
@@ -266,6 +268,26 @@ class SequentialPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixin):
         )
 
 
+class _BoundedTypeViolation(Exception):
+    """A fluent got a value outside the bounds of its numeric type."""
+
+    def __init__(
+        self, fluent: FNode, value: FNode, action_instance: Optional[ActionInstance]
+    ):
+        super().__init__(f"{fluent} = {value} is out of the bounds of {fluent.type}")
+        self.action_instance = action_instance
+
+
+def _is_within_bounds(f_type: Type, value: FNode) -> bool:
+    """Returns whether value respects the bounds of f_type, if it is a numeric type."""
+    if not (f_type.is_int_type() or f_type.is_real_type()):
+        return True
+    f_type = cast(_RealType, f_type)
+    v = value.constant_value()
+    lower, upper = f_type.lower_bound, f_type.upper_bound
+    return (lower is None or lower <= v) and (upper is None or v <= upper)
+
+
 class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixin):
     """
     Performs :class:`~unified_planning.plans.Plan` validation.
@@ -369,10 +391,13 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
     ) -> UPState:
         updates: Dict[FNode, FNode] = {}
         assigned: Dict[FNode, Optional[ActionInstance]] = {}
+        # the last action instance that wrote each fluent, to blame for a bad value
+        writer: Dict[FNode, Optional[ActionInstance]] = {}
         for effs, sim_eff, ai in effects:
             for eff in effs:
                 changes = self._apply_effect(state, se, ai, eff, updates, problem)
                 for f, v in changes.items():
+                    writer[f] = ai
                     if f in assigned or (f in updates and eff.is_assignment()):
                         if f.type.is_bool_type() and assigned[f] == ai:
                             # Handle "delete before add" semantics
@@ -393,6 +418,7 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
                     dict(zip(ai.action.parameters, ai.actual_parameters)),
                 )
                 for f, v in zip(fluents, values):
+                    writer[f] = ai
                     if f in updates:
                         if f.type.is_bool_type() and assigned[f] == ai:
                             # Handle "delete before add" semantics
@@ -403,6 +429,9 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
                     else:
                         updates[f] = v
                         assigned[f] = ai
+        for f, v in updates.items():
+            if not _is_within_bounds(f.type, v):
+                raise _BoundedTypeViolation(f, v, writer[f])
         return state.make_child(updated_values=updates)
 
     def _apply_effect(
@@ -518,6 +547,31 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
                 dict(zip(ai.action.parameters, ai.actual_parameters))
             )
 
+    def _check_initial_state_bounds(self, problem: Problem):
+        """
+        Raises an UPProblemDefinitionError if a fluent starts outside the bounds of its
+        numeric type.
+        """
+        explicit_values = problem.explicit_initial_values
+        out_of_bounds = [
+            f_exp
+            for f_exp, v in explicit_values.items()
+            if not _is_within_bounds(f_exp.type, v)
+        ]
+        # a default out of bounds matters only if some grounding falls back on it
+        for f, default in problem.fluents_defaults.items():
+            if not _is_within_bounds(f.type, default):
+                out_of_bounds.extend(
+                    f_exp
+                    for f_exp in get_all_fluent_exp(problem, f)
+                    if f_exp not in explicit_values
+                )
+        if out_of_bounds:
+            raise UPProblemDefinitionError(
+                "The initial state of the problem gives some fluents a value out of "
+                f"the bounds of their type: {out_of_bounds}"
+            )
+
     def _validate(
         self, problem: "AbstractProblem", plan: "unified_planning.plans.Plan"
     ) -> "up.engines.results.ValidationResult":
@@ -535,6 +589,7 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
         assert isinstance(problem, Problem)
         em = problem.environment.expression_manager
         se = StateEvaluator(problem=problem)
+        self._check_initial_state_bounds(problem)
 
         # A durative action must last strictly more than 0, whatever its duration
         # constraint allows.
@@ -750,6 +805,17 @@ class TimeTriggeredPlanValidator(engines.engine.Engine, mixins.PlanValidatorMixi
                         metric_evaluations=None,
                         reason=FailedValidationReason.INAPPLICABLE_ACTION,
                         inapplicable_action=opt_ai,
+                        trace=trace,
+                    )
+                except _BoundedTypeViolation as e:
+                    logs = [LogMessage(LogLevel.INFO, f"{e} at time {time}")]
+                    return ValidationResult(
+                        status=ValidationResultStatus.INVALID,
+                        engine_name=self.name,
+                        log_messages=logs,
+                        metric_evaluations=None,
+                        reason=FailedValidationReason.INAPPLICABLE_ACTION,
+                        inapplicable_action=e.action_instance,
                         trace=trace,
                     )
                 except UPStateMissingFluentError:
