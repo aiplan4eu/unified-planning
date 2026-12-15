@@ -576,6 +576,36 @@ def get_example_problems():
         ],
     )
 
+    # bounded numeric with undefined initial value: x has no value until set_x, and an
+    # undefined x satisfies its bounds
+    problem = Problem("basic_undef_bounded_numeric")
+    x = problem.add_fluent("x", IntType(0, 5))
+    y = problem.add_fluent("y", IntType(), default_initial_value=0)
+    touch_y = InstantaneousAction("touch_y")  # never reads or writes x
+    touch_y.add_effect(y, 1)
+    problem.add_action(touch_y)
+    set_x = InstantaneousAction("set_x")
+    set_x.add_effect(x, 3)
+    problem.add_action(set_x)
+    inc_x = InstantaneousAction("inc_x")
+    inc_x.add_increase_effect(x, 3)
+    problem.add_action(inc_x)
+    problem.add_goal(Equals(y, 1))
+    problems["basic_undef_bounded_numeric"] = TestCase(
+        problem=problem,
+        solvable=True,
+        valid_plans=[
+            up.plans.SequentialPlan([touch_y()]),
+            up.plans.SequentialPlan([set_x(), touch_y()]),
+        ],
+        invalid_plans=[
+            # 3 + 3 is out of the bounds of x
+            up.plans.SequentialPlan([set_x(), inc_x(), touch_y()]),
+            # inc_x relies on the undefined value of x
+            up.plans.SequentialPlan([inc_x(), touch_y()]),
+        ],
+    )
+
     # numeric with timed effect and undefined initial value
     problem = Problem("undef_numeric_with_timed_effects")
     object_type = UserType("Obj")

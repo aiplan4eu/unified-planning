@@ -135,7 +135,9 @@ class UPSequentialSimulator(Engine, SequentialSimulatorMixin):
                 si.environment.free_vars_extractor.get(si)
             )
 
-        # Add bounded types as state invariants
+        # Add bounded types as state invariants, kept apart from the explicit ones
+        # because a fluent with no value yet satisfies its bounds
+        self._bound_invariants: List[FNode] = []
         em = self._problem.environment.expression_manager
         for f in self._problem.fluents:
             lower_bound, upper_bound = None, None
@@ -146,11 +148,11 @@ class UPSequentialSimulator(Engine, SequentialSimulatorMixin):
             if lower_bound is not None:
                 for f_e in get_all_fluent_exp(self._problem, f):
                     self._fluent_exps_in_state_invariants.add(f_e)
-                    self._state_invariants.append(em.LE(lower_bound, f_e))
+                    self._bound_invariants.append(em.LE(lower_bound, f_e))
             if upper_bound is not None:
                 for f_e in get_all_fluent_exp(self._problem, f):
                     self._fluent_exps_in_state_invariants.add(f_e)
-                    self._state_invariants.append(em.LE(f_e, upper_bound))
+                    self._bound_invariants.append(em.LE(f_e, upper_bound))
 
         self._fluents_in_state_invariants: Set[Fluent] = set(
             (fe.fluent() for fe in self._fluent_exps_in_state_invariants)
@@ -190,19 +192,48 @@ class UPSequentialSimulator(Engine, SequentialSimulatorMixin):
             self._initial_state = UPState(
                 self._problem.explicit_initial_values, self._problem
             )
-            for si in self._state_invariants:
-                try:
-                    is_satisfied = self._se.evaluate(
-                        si, self._initial_state
-                    ).bool_constant_value()
-                except UPStateMissingFluentError:
-                    is_satisfied = False
-                if not is_satisfied:
-                    raise UPProblemDefinitionError(
-                        "The initial state of the problem already violates the state invariants"
-                    )
+            try:
+                is_satisfied = not self._unsatisfied_state_invariants(
+                    self._initial_state, early_termination=True
+                )
+            except UPStateMissingFluentError:
+                is_satisfied = False
+            if not is_satisfied:
+                raise UPProblemDefinitionError(
+                    "The initial state of the problem already violates the state invariants"
+                )
         assert self._initial_state is not None
         return self._initial_state
+
+    def _unsatisfied_state_invariants(
+        self, state: "up.model.State", early_termination: bool = False
+    ) -> List[FNode]:
+        """
+        Returns the state invariants, explicit or derived from bounded types, that the
+        given state violates; only the first one if early_termination is set.
+
+        A bound invariant reads a single fluent instance: one with no value in the state
+        satisfies it, as a bound constrains a value only once there is one.
+
+        :raises UPStateMissingFluentError: If an explicit state invariant involves a
+            fluent with an undefined value in the state.
+        """
+        unsatisfied: List[FNode] = []
+        for si in self._state_invariants:
+            if not self._se.evaluate(si, state).bool_constant_value():
+                unsatisfied.append(si)
+                if early_termination:
+                    return unsatisfied
+        for bi in self._bound_invariants:
+            try:
+                is_satisfied = self._se.evaluate(bi, state).bool_constant_value()
+            except UPStateMissingFluentError:
+                is_satisfied = True
+            if not is_satisfied:
+                unsatisfied.append(bi)
+                if early_termination:
+                    return unsatisfied
+        return unsatisfied
 
     def _is_applicable(
         self,
@@ -321,12 +352,11 @@ class UPSequentialSimulator(Engine, SequentialSimulatorMixin):
                     updated_values[fluent] = value
 
         new_state = state.make_child(updated_values)
-        for si in self._state_invariants:
-            if not self._se.evaluate(si, new_state).bool_constant_value():
-                raise UPInvalidActionError(
-                    "The given action is not applicable because it violates state invariants.",
-                    "Bounded numeric types are checked as state invariants.",
-                )
+        if self._unsatisfied_state_invariants(new_state, early_termination=True):
+            raise UPInvalidActionError(
+                "The given action is not applicable because it violates state invariants.",
+                "Bounded numeric types are checked as state invariants.",
+            )
         return new_state
 
     def _evaluate_effect(
@@ -585,13 +615,13 @@ class UPSequentialSimulator(Engine, SequentialSimulatorMixin):
                     f"The UPSequentialSimulator uses the UPState but {type(state).__name__} is given."
                 )
             new_partial_state = state.make_child(updated_values)
-            for si in self._state_invariants:
-                if not self._se.evaluate(si, new_partial_state).bool_constant_value():
-                    unsatisfied_conditions.append(si)
-                    if reason is None:
-                        reason = InapplicabilityReasons.VIOLATES_STATE_INVARIANTS
-                    if early_termination:
-                        break
+            unsatisfied_invariants = self._unsatisfied_state_invariants(
+                new_partial_state, early_termination
+            )
+            if unsatisfied_invariants:
+                unsatisfied_conditions.extend(unsatisfied_invariants)
+                if reason is None:
+                    reason = InapplicabilityReasons.VIOLATES_STATE_INVARIANTS
         return unsatisfied_conditions, reason
 
     def get_unsatisfied_goals(

@@ -24,7 +24,7 @@ from unified_planning.model import State
 from unified_planning.plans import ActionInstance
 from unified_planning.test import unittest_TestCase, main
 from unified_planning.test.examples import get_example_problems
-from unified_planning.exceptions import UPUsageError
+from unified_planning.exceptions import UPProblemDefinitionError, UPUsageError
 
 
 class TestSimulator(unittest_TestCase):
@@ -281,3 +281,22 @@ class TestSimulator(unittest_TestCase):
         next_state = simulator.apply(state, a1)
         assert next_state is not None
         self.assertTrue(simulator.is_goal(next_state))
+
+    def test_undefined_bounded_fluent_does_not_block_actions(self):
+        # touch_y leaves x undefined, which satisfies the bounds of x
+        problem = self.problems["basic_undef_bounded_numeric"].problem
+        touch_y, set_x = problem.action("touch_y"), problem.action("set_x")
+        simulator = UPSequentialSimulator(problem)
+        state = simulator.get_initial_state()
+        self.assertTrue(simulator.is_applicable(state, touch_y))
+        applicable = [a for a, _ in simulator.get_applicable_actions(state)]
+        self.assertEqual(applicable, [touch_y, set_x])
+
+    def test_explicit_invariant_on_undefined_fluent_is_violated(self):
+        # unlike a bound, an explicit invariant reading an undefined fluent does not hold,
+        # as goals and conditions reading one do not
+        problem = self.problems["basic_undef_bounded_numeric"].problem.clone()
+        problem.add_state_invariant(LE(problem.fluent("x"), 5))
+        simulator = UPSequentialSimulator(problem)
+        with self.assertRaises(UPProblemDefinitionError):
+            simulator.get_initial_state()
