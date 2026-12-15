@@ -14,6 +14,8 @@
 #
 
 from unified_planning.shortcuts import *
+from unified_planning.engines import ValidationResultStatus
+from unified_planning.plans import SequentialPlan, ActionInstance
 from unified_planning.test import unittest_TestCase
 from unified_planning.test.examples import get_example_problems
 
@@ -218,3 +220,57 @@ class TestUndefinedInitialNumericRemover(unittest_TestCase):
         # the original interpreted-function condition plus the tracker it reads
         self.assertEqual(len(conditions), 2)
         self.assertIn(is_value_defined(undef_move.o), conditions)
+
+    def test_bounded_types_undef_numeric(self):
+        a = Fluent("a", IntType(5, 10))
+        b = Fluent("b", RealType(-3, -1))
+        c = Fluent("c", IntType(None, -3))
+        d = Fluent("d", IntType(None, 5))
+        e = Fluent("e", IntType())
+        g = Fluent("g", IntType(5, 10))
+        done = Fluent("done")
+
+        set_a = InstantaneousAction("set_a")
+        set_a.add_effect(a, 7)
+        set_e = InstantaneousAction("set_e")
+        set_e.add_effect(e, 4)
+        set_e.add_effect(e, 2, condition=done)
+        fin = InstantaneousAction("fin")
+        fin.add_effect(done, True)
+
+        problem = Problem("bounded_undef_numeric")
+        for f in (a, b, c, d, e, g):
+            problem.add_fluent(f)
+        problem.add_fluent(done, default_initial_value=False)
+        problem.add_actions([set_a, set_e, fin])
+        problem.add_goal(done)
+        self.assertTrue(problem.kind.has_undefined_initial_numeric())
+        self.assertTrue(problem.kind.has_bounded_types())
+
+        with Compiler(
+            compilation_kind="UNDEFINED_INITIAL_NUMERIC_REMOVING",
+            problem_kind=problem.kind,
+        ) as compiler:
+            compiled_problem = compiler.compile(problem).problem
+            assert isinstance(compiled_problem, Problem)
+
+        expected_defaults = {a: 7, b: -3, c: -3, d: 0, e: 2, g: 5}
+        for fluent, expected in expected_defaults.items():
+            default = compiled_problem.fluents_defaults[fluent]
+            self.assertEqual(default.constant_value(), expected)
+            self.assertTrue(fluent.type.is_compatible(default.type))
+
+        # the injected defaults respect the bounds, so the compiled problem is
+        # well-formed (also once the bounds are compiled into conditions) and the
+        # plan of the original problem is still valid on it
+        with Compiler(
+            compilation_kind="BOUNDED_TYPES_REMOVING",
+            problem_kind=compiled_problem.kind,
+        ) as compiler:
+            no_bounds_problem = compiler.compile(compiled_problem).problem
+        for p in (compiled_problem, no_bounds_problem):
+            plan = SequentialPlan([ActionInstance(p.action("fin"))])
+            with PlanValidator(problem_kind=p.kind, plan_kind=plan.kind) as validator:
+                self.assertEqual(
+                    validator.validate(p, plan).status, ValidationResultStatus.VALID
+                )
