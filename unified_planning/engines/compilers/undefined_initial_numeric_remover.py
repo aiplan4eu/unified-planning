@@ -34,9 +34,10 @@ from unified_planning.model import (
 )
 from unified_planning.model.problem_kind_versioning import LATEST_PROBLEM_KIND_VERSION
 from unified_planning.model.walkers.free_vars import FreeVarsExtractor
+from unified_planning.model.types import _IntType, _RealType
 from unified_planning.engines.compilers.utils import replace_action
 from fractions import Fraction
-from typing import Optional, Union, List, Dict, Set
+from typing import Optional, Union, List, Dict, Set, cast
 from functools import partial
 from collections import defaultdict
 
@@ -64,11 +65,13 @@ class UndefinedInitialNumericRemover(engines.engine.Engine, CompilerMixin):
     - A numeric fluent read inside the arguments of an :class:`~unified_planning.model.InterpretedFunction`
       call still counts as a read, so the tracking fluent is added wherever the interpreted function
       appears: in conditions, in durations, and in the expressions used to compute effect values.
+    - The numeric fluent is given a default initial value within its bounds; this value
+      is never read while the fluent is undefined.
 
     Note:
         Since conditions in this library are evaluated as non-short-circuiting conjunctions, an interpreted
         function over an undefined numeric fluent is still called with that fluent's injected default value
-        (``0``, unless a constant assignment sets a lower default) even in states where the corresponding
+        (see :func:`get_default_initial_values`) even in states where the corresponding
         tracking fluent is ``False`` and the overall condition is therefore unsatisfied regardless. The
         interpreted function's callable must be able to handle this default value without raising.
 
@@ -211,6 +214,10 @@ class UndefinedInitialNumericRemover(engines.engine.Engine, CompilerMixin):
         for fluent in undef_fluents:
             (v_exp,) = env.expression_manager.auto_promote(
                 default_initial_value[fluent]
+            )
+            assert fluent.type.is_compatible(v_exp.type), (
+                f"Default initial value {v_exp} of fluent '{fluent.name}' is not "
+                f"compatible with its type {fluent.type}"
             )
             new_problem.fluents_defaults[fluent] = v_exp
 
@@ -484,10 +491,13 @@ def get_default_initial_values(
     Picks the value each fluent in `undef_fluents` gets in `problem`'s initial state
     once its initial value is no longer left undefined.
 
-    For a fluent that is unconditionally assigned a constant somewhere in the problem's
-    actions, the smallest such constant is used. Every other fluent
-    (never assigned a constant, or only assigned non-constant expressions, such as the
-    result of an interpreted function) falls back to ``0``.
+    The chosen value always lies within the fluent's bounds:
+
+    - a fluent that is assigned a constant somewhere in the problem's actions gets the
+      smallest such constant;
+    - every other fluent (never assigned a constant, or only assigned non-constant
+      expressions, such as the result of an interpreted function) gets the lower bound
+      of its type if it has one, else ``0``, or its upper bound if that is below ``0``.
     """
     undef_fluents_set = set(undef_fluents)
     default_initial_value = {}
@@ -518,7 +528,17 @@ def get_default_initial_values(
         )
 
         if fluent not in default_initial_value:
-            if fluent.type.is_int_type():
+            # no constant assignment (an assigned constant is already within the
+            # bounds, as the type checker rejects out-of-bounds constant effects):
+            # the lower bound if any, else 0, unless 0 is above the upper bound
+            fluent_type = cast(Union[_IntType, _RealType], fluent.type)
+            lower_bound = fluent_type.lower_bound
+            upper_bound = fluent_type.upper_bound
+            if lower_bound is not None:
+                default_initial_value[fluent] = lower_bound
+            elif upper_bound is not None and upper_bound < 0:
+                default_initial_value[fluent] = upper_bound
+            elif fluent.type.is_int_type():
                 default_initial_value[fluent] = 0
             elif fluent.type.is_real_type():
                 default_initial_value[fluent] = Fraction(0)
