@@ -537,6 +537,7 @@ class TestProblem(unittest_TestCase):
             "basic_numeric",
             "basic_numeric_with_timed_effect",
             "basic_undef_numeric",
+            "basic_undef_bounded_numeric",
             "sched:basic",
             "sched:resource_set",
             "sched:jobshop-ft06-operators",
@@ -605,6 +606,7 @@ class TestProblem(unittest_TestCase):
     def test_undefined_initial_state(self):
         undefs_num = [
             "basic_undef_numeric",
+            "basic_undef_bounded_numeric",
             "undef_numeric_with_timed_effects",
             "interpreted_functions_undef_numeric",
             "interpreted_functions_undef_numeric_durative",
