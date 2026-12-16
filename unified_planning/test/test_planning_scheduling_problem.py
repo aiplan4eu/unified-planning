@@ -26,6 +26,15 @@ from unified_planning.engines import (
     ValidationResultStatus,
 )
 from unified_planning.engines.compilers import ActivitiesRemover
+from unified_planning.engines.compilers.utils import (
+    GLOBAL_END_TIMEPOINT,
+    GLOBAL_START_TIMEPOINT,
+    ActivityTimepoint,
+    TimepointBound,
+    TimepointComparison,
+    activities_as_actions,
+    timepoint_constraints,
+)
 from unified_planning.environment import Environment
 from unified_planning.exceptions import (
     UPProblemDefinitionError,
@@ -432,6 +441,159 @@ class TestPlanningSchedulingPlanValidator(unittest_TestCase):
         self.assertEqual(
             self._validate(pb, plan).reason, FailedValidationReason.INAPPLICABLE_ACTION
         )
+
+
+class TestActivityHelpers(unittest_TestCase):
+    """`activities_as_actions` and `timepoint_constraints`, which the compiler and
+    the engines that support activities share."""
+
+    def _split(self, pb: PlanningSchedulingProblem):
+        new_problem, activities = activities_as_actions(pb, "new")
+        return new_problem, activities, timepoint_constraints(pb, activities.present)
+
+    def test_activities_as_actions(self):
+        pb, a, b = _two_activities()
+        pb.add_quality_metric(MinimizeMakespan())
+        new_problem, activities, items = self._split(pb)
+        self.assertEqual(items, [])
+        self.assertEqual(new_problem.name, "new")
+        self.assertEqual(activities_as_actions(pb)[0].name, pb.name)
+        # the actions of the problem are kept, with no quality metric
+        self.assertIs(new_problem.action("switch"), pb.action("switch"))
+        self.assertEqual(new_problem.quality_metrics, [])
+        self.assertEqual(set(activities.action_of), {"a", "b"})
+        present_a, present_b = activities.present["a"], activities.present["b"]
+        # a is mandatory, b optional
+        self.assertIn(present_a, new_problem.goals)
+        self.assertNotIn(present_b, new_problem.goals)
+        action = activities.action_of["a"]
+        # the action of a requires a to be absent at its start, and makes it present
+        conditions = [c for cs in action.conditions.values() for c in cs]
+        self.assertIn(Not(present_a), conditions)
+        effects = [e for es in action.effects.values() for e in es]
+        self.assertTrue(any(e.fluent == present_a for e in effects))
+        # a plan of the temporal problem goes back to a PlanningSchedulingPlan
+        plan = TimeTriggeredPlan(
+            [
+                (Fraction(0), ActionInstance(pb.action("switch")), None),
+                (Fraction(0), ActionInstance(action), Fraction(4)),
+            ]
+        )
+        back = activities.to_planning_scheduling_plan(pb, plan)
+        instances = [i for _, i, _ in back.timed_instances]
+        self.assertIsInstance(instances[0], ActionInstance)
+        assert isinstance(instances[1], ActivityInstance)
+        self.assertEqual(instances[1].activity, a)
+        # the instances of the ignored actions are dropped
+        without_switch = activities.to_planning_scheduling_plan(pb, plan, {"switch"})
+        self.assertEqual(len(without_switch.timed_instances), 1)
+
+    def test_parameters_are_unsupported(self):
+        pb, a, b = _two_activities()
+        a.add_parameter("x", BoolType())
+        with self.assertRaises(UPUnsupportedProblemTypeError):
+            activities_as_actions(pb)
+
+    def test_comparisons(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end + 1, b.start))
+        pb.add_constraint(Equals(a.start, 3))
+        pb.add_constraint(Not(LE(b.end, a.start)))
+        _, activities, items = self._split(pb)
+        start_a = ActivityTimepoint(a, TimepointKind.START)
+        end_a = ActivityTimepoint(a, TimepointKind.END)
+        start_b = ActivityTimepoint(b, TimepointKind.START)
+        end_b = ActivityTimepoint(b, TimepointKind.END)
+        self.assertTrue(all(isinstance(i, TimepointComparison) for i in items))
+        bounds = [c.bounds for c in items if isinstance(c, TimepointComparison)]
+        self.assertEqual(
+            bounds,
+            [
+                [TimepointBound(end_a, Fraction(1), start_b, False)],
+                [
+                    TimepointBound(
+                        start_a, Fraction(-3), GLOBAL_START_TIMEPOINT, False
+                    ),
+                    TimepointBound(GLOBAL_START_TIMEPOINT, Fraction(3), start_a, False),
+                ],
+                # not (end(b) <= start(a)) is start(a) < end(b)
+                [TimepointBound(start_a, Fraction(0), end_b, True)],
+            ],
+        )
+        # b is optional: the comparisons that mention it are scoped by its presence
+        scopes = [c.scope for c in items if isinstance(c, TimepointComparison)]
+        self.assertEqual(scopes, [[b], [], [b]])
+
+    def test_presence_goals(self):
+        pb, a, b = _two_activities()
+        c = pb.add_activity("c", duration=2, optional=True)
+        pb.add_constraint(Implies(b.present, c.present))
+        # scoped by the presence of b, by projection
+        pb.add_constraint(And(c.present, LE(a.end, b.start + 10)))
+        _, activities, items = self._split(pb)
+        present_b, present_c = activities.present["b"], activities.present["c"]
+        goals = [i for i in items if not isinstance(i, TimepointComparison)]
+        comparisons = [i for i in items if isinstance(i, TimepointComparison)]
+        self.assertEqual(
+            goals,
+            [
+                Implies(And(), Implies(present_b, present_c)),
+                Implies(And(present_b), present_c),
+            ],
+        )
+        self.assertEqual(len(comparisons), 1)
+        self.assertEqual(comparisons[0].scope, [b])
+
+    def test_scope(self):
+        pb, a, b = _two_activities()
+        flag = pb.add_fluent("flag", BoolType(), default_initial_value=False)
+        # a false static scope disables the constraint, a true one is dropped
+        pb.add_constraint(LE(a.end, b.start), scope=[flag])
+        pb.add_constraint(LE(a.end, b.start), scope=[Not(flag)])
+        _, _, items = self._split(pb)
+        self.assertEqual(len(items), 1)
+        assert isinstance(items[0], TimepointComparison)
+        self.assertEqual(items[0].scope, [b])
+        # a negated presence is not supported
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end, 10), scope=[Not(b.present)])
+        with self.assertRaises(UPUnsupportedProblemTypeError):
+            self._split(pb)
+
+    def test_end_of_the_plan(self):
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end, GlobalEndTiming()))  # always true: dropped
+        pb.add_constraint(LE(GlobalEndTiming(), a.end + 10))  # a horizon
+        _, _, items = self._split(pb)
+        assert len(items) == 1 and isinstance(items[0], TimepointComparison)
+        self.assertEqual(
+            items[0].bounds,
+            [
+                TimepointBound(
+                    GLOBAL_END_TIMEPOINT,
+                    Fraction(-10),
+                    ActivityTimepoint(a, TimepointKind.END),
+                    False,
+                )
+            ],
+        )
+        # a lower bound on the end of the plan is not supported
+        pb, a, b = _two_activities()
+        pb.add_constraint(LE(a.end + 1, GlobalEndTiming()))
+        with self.assertRaises(UPUnsupportedProblemTypeError):
+            self._split(pb)
+
+    def test_unsupported(self):
+        cases = [
+            lambda a, b: Or(LE(a.end, b.start), LE(b.end, a.start)),
+            lambda a, b: LE(Plus(a.end, b.start), 12),
+            lambda a, b: Not(Equals(a.end, b.start)),
+        ]
+        for case in cases:
+            pb, a, b = _two_activities()
+            pb.add_constraint(case(a, b))
+            with self.assertRaises(UPUnsupportedProblemTypeError):
+                self._split(pb)
 
 
 class TestActivitiesRemover(unittest_TestCase):

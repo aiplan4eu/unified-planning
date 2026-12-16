@@ -21,6 +21,7 @@ import unified_planning as up
 from unified_planning.exceptions import (
     UPConflictingEffectsException,
     UPProblemDefinitionError,
+    UPUnsupportedProblemTypeError,
     UPUsageError,
 )
 from unified_planning.environment import Environment
@@ -49,15 +50,28 @@ from unified_planning.model import (
     TemporalOversubscription,
     AbstractProblem,
     Timepoint,
+    TimepointKind,
     Timing,
+    StartTiming,
 )
+from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
 from unified_planning.model.scheduling import Activity
-from unified_planning.plans import ActionInstance
+from unified_planning.model.walkers.identitydag import IdentityDagWalker
+from unified_planning.plans import (
+    ActionInstance,
+    ActivityInstance,
+    Plan,
+    PlanningSchedulingPlan,
+    TimeTriggeredPlan,
+)
+from unified_planning.plans.planning_scheduling_plan import TimedInstance
 from typing import (
+    AbstractSet,
     Callable,
     Dict,
     Iterable,
     List,
+    NamedTuple,
     Optional,
     OrderedDict,
     Sequence,
@@ -776,3 +790,325 @@ def activity_to_durative_action(activity: Activity) -> DurativeAction:
     for timing, simulated_effect in activity.simulated_effects.items():
         action.set_simulated_effect(own_timing(timing), simulated_effect)
     return action
+
+
+class ActivityActions:
+    """The durative actions that stand for the activities of a
+    :class:`~unified_planning.model.planning_scheduling.PlanningSchedulingProblem` in a
+    temporal :class:`~unified_planning.model.Problem`, built by
+    :func:`activities_as_actions`.
+
+    Each activity becomes the durative action of :func:`activity_to_durative_action`, and
+    the new boolean fluent ``present_<activity>`` holds once it has started: the action
+    requires it false at its start and sets it there, so it occurs at most once. A mandatory
+    activity has its fluent as a goal.
+    """
+
+    def __init__(self, action_of: Dict[str, DurativeAction], present: Dict[str, FNode]):
+        self._action_of = action_of
+        self._present = present
+
+    @property
+    def action_of(self) -> Dict[str, DurativeAction]:
+        """The action of each activity, by the name of the activity."""
+        return self._action_of
+
+    @property
+    def present(self) -> Dict[str, FNode]:
+        """The fluent expression that holds once each activity has started, by the name of
+        the activity."""
+        return self._present
+
+    def to_planning_scheduling_plan(
+        self,
+        problem: PlanningSchedulingProblem,
+        plan: Plan,
+        ignored: AbstractSet[str] = frozenset(),
+    ) -> PlanningSchedulingPlan:
+        """Returns the :class:`~unified_planning.plans.PlanningSchedulingPlan` of `problem`
+        that the time-triggered `plan` of the temporal problem stands for: each instance of
+        the action of an activity becomes an instance of the activity, and the instances of
+        the actions named in `ignored` are dropped."""
+        assert isinstance(plan, TimeTriggeredPlan)
+        timed_instances: List[TimedInstance] = []
+        for start, action_instance, duration in plan.timed_actions:
+            # by name: the hash of an action depends on its conditions and effects, which
+            # may change after the action is created
+            name = action_instance.action.name
+            if name in ignored:
+                continue
+            if name in self._action_of:
+                activity = problem.get_activity(name)
+                timed_instances.append((start, ActivityInstance(activity), duration))
+            else:
+                timed_instances.append((start, action_instance, duration))
+        return PlanningSchedulingPlan(timed_instances, plan.environment)
+
+
+def activities_as_actions(
+    problem: PlanningSchedulingProblem, name: Optional[str] = None
+) -> Tuple[Problem, ActivityActions]:
+    """
+    Returns a temporal :class:`~unified_planning.model.Problem` with everything `problem`
+    has but its activities, constraints and quality metrics, plus one durative action per
+    activity, the fluents ``present_<activity>`` and the goals of the mandatory activities,
+    as described in :class:`ActivityActions`. The actions of `problem` are shared, not
+    cloned.
+
+    The constraints are left out: :func:`timepoint_constraints` reads them. So are the
+    quality metrics, since a caller adding actions of its own must map their costs too.
+
+    :param problem: The problem whose activities are converted.
+    :param name: The name of the new problem; by default, the name of `problem`.
+    :return: The new problem, and the actions and presence fluents of the activities.
+    :raises UPUnsupportedProblemTypeError: If an activity has parameters.
+    """
+    env = problem.environment
+    em = env.expression_manager
+    new_problem = Problem(problem.name if name is None else name, env)
+    Problem._clone_to_without_actions_and_metrics(problem, new_problem)
+    for action in problem.actions:
+        new_problem.add_action(action)
+    action_of: Dict[str, DurativeAction] = {}
+    present: Dict[str, FNode] = {}
+    for activity in problem.activities:
+        if len(activity.parameters) > 0:
+            raise UPUnsupportedProblemTypeError(
+                f"The activity {activity.name} has parameters, which are not supported."
+            )
+        action = activity_to_durative_action(activity)
+        new_problem.add_action(action)
+        action_of[activity.name] = action
+    for activity in problem.activities:
+        fluent = Fluent(
+            get_fresh_name(new_problem, f"present_{activity.name}"),
+            env.type_manager.BoolType(),
+            environment=env,
+        )
+        new_problem.add_fluent(fluent, default_initial_value=False)
+        present_exp = em.FluentExp(fluent)
+        present[activity.name] = present_exp
+        action = action_of[activity.name]
+        action.add_condition(StartTiming(), em.Not(present_exp))
+        action.add_effect(StartTiming(), present_exp, True)
+        if not activity.optional:
+            new_problem.add_goal(present_exp)
+    return new_problem, ActivityActions(action_of, present)
+
+
+class ActivityTimepoint(NamedTuple):
+    """A timepoint of an activity, or of the plan if `activity` is None (then `kind` is
+    GLOBAL_START or GLOBAL_END)."""
+
+    activity: Optional[Activity]
+    kind: TimepointKind
+
+
+GLOBAL_START_TIMEPOINT = ActivityTimepoint(None, TimepointKind.GLOBAL_START)
+GLOBAL_END_TIMEPOINT = ActivityTimepoint(None, TimepointKind.GLOBAL_END)
+
+
+class TimepointBound(NamedTuple):
+    """The bound ``p + k <= q``, or ``p + k < q`` if `strict`."""
+
+    p: ActivityTimepoint
+    k: Fraction
+    q: ActivityTimepoint
+    strict: bool
+
+
+class TimepointComparison(NamedTuple):
+    """A conjunct of a constraint that compares two timepoints. It holds when each of its
+    `bounds` holds (two for an equality, one otherwise), and is enforced only when every
+    activity of `scope` is present."""
+
+    constraint: FNode  # the constraint the conjunct comes from
+    atom: FNode  # the conjunct, with the presences and the static fluents rewritten
+    bounds: List[TimepointBound]
+    scope: List[Activity]
+
+
+def timepoint_constraints(
+    problem: PlanningSchedulingProblem, present: Dict[str, FNode]
+) -> List[Union[FNode, TimepointComparison]]:
+    """
+    Splits the constraints of `problem` (:meth:`all_constraints`) into goals over the
+    presences and comparisons between timepoints, in the order of the constraints.
+
+    In a constraint and its scope, the presence of each activity becomes the fluent
+    `present[name]` and each static fluent its initial value. The elements of the scope
+    that become true are dropped; if one becomes false, the constraint is never enforced and
+    is dropped. The constraint is then split into its conjuncts: one without timepoints
+    becomes the goal ``Implies(And(scope), conjunct)``, and one with timepoints a
+    :class:`TimepointComparison`. A comparison whose bounds all hold in every plan
+    (``p + k <= GLOBAL_END`` with ``k <= 0``) is dropped.
+
+    :param problem: The problem whose constraints are split.
+    :param present: The fluent expression of the presence of each activity, by name, as in
+        :attr:`ActivityActions.present`.
+    :return: The goals and the comparisons.
+    :raises UPUnsupportedProblemTypeError: If a conjunct with timepoints is not a
+        comparison ``<=``, ``<`` or ``==`` (possibly negated) between two timepoints, each
+        plus a constant, if it is scoped by something else than the presence of an
+        activity, or if it bounds the end of the plan from below.
+    :raises UPProblemDefinitionError: If a constraint mentions a fluent that is not static,
+        or a static fluent without an initial value.
+    """
+    em = problem.environment.expression_manager
+    simplifier = problem.environment.simplifier
+    rewriter = _ConstraintRewriter(problem, present)
+    activity_of_present = {
+        fluent_exp: problem.get_activity(name) for name, fluent_exp in present.items()
+    }
+    result: List[Union[FNode, TimepointComparison]] = []
+    for constraint, scope in problem.all_constraints():
+        guard: List[FNode] = []  # the elements of the scope that are not always true
+        for element in scope:
+            rewritten = simplifier.simplify(rewriter.rewrite(element))
+            if rewritten.is_false():
+                break  # the constraint is never enforced
+            if not rewritten.is_true():
+                guard.append(rewritten)
+        else:
+            body = simplifier.simplify(rewriter.rewrite(constraint))
+            for conjunct in body.args if body.is_and() else (body,):
+                if conjunct.is_true():
+                    continue
+                if not _has_timepoints(conjunct):
+                    result.append(em.Implies(em.And(guard), conjunct))
+                    continue
+                parser = _ComparisonParser(problem, constraint)
+                scope_activities: List[Activity] = []
+                for element in guard:
+                    activity = activity_of_present.get(element)
+                    if activity is None:
+                        raise parser.unsupported(
+                            f"its scope element {element} is not the presence of an "
+                            "activity"
+                        )
+                    scope_activities.append(activity)
+                bounds = parser.bounds(conjunct)
+                if bounds:
+                    result.append(
+                        TimepointComparison(
+                            constraint, conjunct, bounds, scope_activities
+                        )
+                    )
+    return result
+
+
+class _ComparisonParser:
+    """Reads the bounds of a conjunct that compares two timepoints."""
+
+    def __init__(self, problem: PlanningSchedulingProblem, constraint: FNode):
+        self._problem = problem
+        self._constraint = constraint
+
+    def unsupported(self, reason: str) -> UPUnsupportedProblemTypeError:
+        return UPUnsupportedProblemTypeError(
+            f"The constraint {self._constraint} is not supported: {reason}."
+        )
+
+    def bounds(self, atom: FNode) -> List[TimepointBound]:
+        """The bounds of `atom`, without those that hold in every plan."""
+        if atom.is_equals():
+            sides = [(atom.arg(0), atom.arg(1)), (atom.arg(1), atom.arg(0))]
+            strict = False
+        elif atom.is_not() and (atom.arg(0).is_le() or atom.arg(0).is_lt()):
+            # not (a <= b) is b < a, not (a < b) is b <= a
+            inner = atom.arg(0)
+            sides = [(inner.arg(1), inner.arg(0))]
+            strict = inner.is_le()
+        elif atom.is_le() or atom.is_lt():
+            sides = [(atom.arg(0), atom.arg(1))]
+            strict = atom.is_lt()
+        else:
+            raise self.unsupported(
+                f"{atom} is not a comparison <=, < or == between two timepoints"
+            )
+        bounds = []
+        for lhs, rhs in sides:
+            p, p_offset = self._linear(lhs)
+            q, q_offset = self._linear(rhs)
+            k = p_offset - q_offset
+            if q == GLOBAL_END_TIMEPOINT:
+                if k < 0 or (k == 0 and not strict):
+                    continue  # every timepoint is at most the end of the plan
+                raise self.unsupported(f"{atom} bounds the end of the plan from below")
+            bounds.append(TimepointBound(p, k, q, strict))
+        return bounds
+
+    def _linear(self, side: FNode) -> Tuple[ActivityTimepoint, Fraction]:
+        """Returns the timepoint and the constant offset of a side of a comparison."""
+        point: Optional[ActivityTimepoint] = None
+        offset = Fraction(0)
+        terms: List[Tuple[FNode, int]] = [(side, 1)]
+        while terms:
+            term, sign = terms.pop()
+            if term.is_plus():
+                terms.extend((a, sign) for a in term.args)
+            elif term.is_minus():
+                terms.append((term.arg(0), sign))
+                terms.append((term.arg(1), -sign))
+            elif term.is_int_constant() or term.is_real_constant():
+                offset += sign * Fraction(term.constant_value())
+            elif term.is_timing_exp():
+                if point is not None or sign < 0:
+                    raise self.unsupported(f"{side} is not a timepoint plus a constant")
+                timing = term.timing()
+                up_timepoint = timing.timepoint
+                if up_timepoint.kind == TimepointKind.GLOBAL_START:
+                    point = GLOBAL_START_TIMEPOINT
+                elif up_timepoint.kind == TimepointKind.GLOBAL_END:
+                    point = GLOBAL_END_TIMEPOINT
+                else:
+                    assert up_timepoint.container is not None
+                    point = ActivityTimepoint(
+                        self._problem.get_activity(up_timepoint.container),
+                        up_timepoint.kind,
+                    )
+                offset += sign * Fraction(timing.delay)
+            else:
+                raise self.unsupported(f"{side} is not a timepoint plus a constant")
+        return (GLOBAL_START_TIMEPOINT if point is None else point), offset
+
+
+class _ConstraintRewriter(IdentityDagWalker):
+    """Replaces the presence of each activity by its fluent and each static fluent by its
+    initial value; timepoints are left unchanged."""
+
+    def __init__(self, problem: PlanningSchedulingProblem, present: Dict[str, FNode]):
+        IdentityDagWalker.__init__(self, problem.environment)
+        self._problem = problem
+        self._present = present
+        self._static_fluents: Set["up.model.Fluent"] = problem.get_static_fluents()
+
+    def rewrite(self, expression: FNode) -> FNode:
+        return self.walk(expression)
+
+    def walk_present_exp(self, expression: FNode, args: List[FNode], **kwargs) -> FNode:
+        return self._present[expression.presence().container]
+
+    def walk_fluent_exp(self, expression: FNode, args: List[FNode], **kwargs) -> FNode:
+        fluent = expression.fluent()
+        if fluent not in self._static_fluents:
+            raise UPProblemDefinitionError(
+                f"The constraint mentions {expression}, but only static fluents can be "
+                "used in a constraint."
+            )
+        value = self._problem.initial_value(self.manager.FluentExp(fluent, args))
+        if value is None:
+            raise UPProblemDefinitionError(
+                f"The constraint mentions {expression}, which has no initial value."
+            )
+        return value
+
+
+def _has_timepoints(expression: FNode) -> bool:
+    stack = [expression]
+    while stack:
+        node = stack.pop()
+        if node.is_timing_exp():
+            return True
+        stack.extend(node.args)
+    return False

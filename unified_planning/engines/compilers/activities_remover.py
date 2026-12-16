@@ -15,22 +15,25 @@
 """This module defines the activities remover class."""
 
 from fractions import Fraction
-from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import unified_planning as up
 import unified_planning.engines as engines
 from unified_planning.engines.compilers.utils import (
-    activity_to_durative_action,
+    GLOBAL_END_TIMEPOINT,
+    GLOBAL_START_TIMEPOINT,
+    ActivityTimepoint,
+    TimepointComparison,
+    ActivityActions,
+    activities_as_actions,
     get_fresh_name,
+    timepoint_constraints,
     updated_minimize_action_costs,
 )
 from unified_planning.engines.mixins.compiler import CompilationKind, CompilerMixin
 from unified_planning.engines.plan_validator import TimeTriggeredPlanValidator
 from unified_planning.engines.results import CompilerResult
-from unified_planning.exceptions import (
-    UPProblemDefinitionError,
-    UPUnsupportedProblemTypeError,
-)
+from unified_planning.exceptions import UPUnsupportedProblemTypeError
 from unified_planning.model import (
     Action,
     DurativeAction,
@@ -47,14 +50,7 @@ from unified_planning.model import (
 )
 from unified_planning.model.planning_scheduling import PlanningSchedulingProblem
 from unified_planning.model.scheduling import Activity
-from unified_planning.model.walkers.identitydag import IdentityDagWalker
-from unified_planning.plans import (
-    ActivityInstance,
-    Plan,
-    PlanningSchedulingPlan,
-    TimeTriggeredPlan,
-)
-from unified_planning.plans.planning_scheduling_plan import TimedInstance
+from unified_planning.plans import Plan
 
 
 class ActivitiesRemover(engines.engine.Engine, CompilerMixin):
@@ -167,14 +163,15 @@ class ActivitiesRemover(engines.engine.Engine, CompilerMixin):
         """
         assert isinstance(problem, PlanningSchedulingProblem)
         env = problem.environment
-        new_problem = Problem(f"{problem.name}_{self.name}", env)
-        Problem._clone_to_without_actions_and_metrics(problem, new_problem)
-        for action in problem.actions:
-            new_problem.add_action(action)
-
-        encoding = _Encoding(problem, new_problem)
-        for constraint, scope in problem.all_constraints():
-            encoding.add_constraint(constraint, scope)
+        new_problem, activities = activities_as_actions(
+            problem, f"{problem.name}_{self.name}"
+        )
+        encoding = _Encoding(problem, new_problem, activities)
+        for item in timepoint_constraints(problem, encoding.present):
+            if isinstance(item, TimepointComparison):
+                encoding.add_comparison(item)
+            else:
+                new_problem.add_goal(item)
 
         new_to_old: Dict[Action, Optional[Action]] = {a: a for a in problem.actions}
         new_to_old.update((a, None) for a in encoding.activity_actions)
@@ -184,43 +181,16 @@ class ActivitiesRemover(engines.engine.Engine, CompilerMixin):
                 metric = updated_minimize_action_costs(metric, new_to_old, env)
             new_problem.add_quality_metric(metric)
 
-        # by name: the hash of an action depends on its conditions and effects, which
-        # the encoding changes after the action is created
-        activity_of = {
-            a.name: problem.get_activity(a.name) for a in encoding.activity_actions
-        }
-        timers = {a.name for a in encoding.timer_actions}
+        timers = frozenset(a.name for a in encoding.timer_actions)
+        activity_actions = encoding.activities
 
         def plan_back_conversion(plan: Plan) -> Plan:
-            assert isinstance(plan, TimeTriggeredPlan)
-            timed_instances: List[TimedInstance] = []
-            for start, action_instance, duration in plan.timed_actions:
-                if action_instance.action.name in timers:
-                    continue
-                activity = activity_of.get(action_instance.action.name)
-                if activity is None:
-                    timed_instances.append((start, action_instance, duration))
-                else:
-                    timed_instances.append(
-                        (start, ActivityInstance(activity), duration)
-                    )
-            return PlanningSchedulingPlan(timed_instances, plan.environment)
+            return activity_actions.to_planning_scheduling_plan(problem, plan, timers)
 
         return CompilerResult(
             new_problem, None, self.name, plan_back_conversion=plan_back_conversion
         )
 
-
-class _Timepoint(NamedTuple):
-    """A timepoint of an activity, or of the plan if `activity` is None (then `kind` is
-    GLOBAL_START or GLOBAL_END)."""
-
-    activity: Optional[Activity]
-    kind: TimepointKind
-
-
-_GLOBAL_START = _Timepoint(None, TimepointKind.GLOBAL_START)
-_GLOBAL_END = _Timepoint(None, TimepointKind.GLOBAL_END)
 
 # a bound to encode, or None when it holds in every plan, and whether its encoding loses no
 # plan that respects the epsilon
@@ -231,32 +201,35 @@ class _Encoding:
     """Builds the compiled problem: one action per activity and the encoding of the
     constraints."""
 
-    def __init__(self, problem: PlanningSchedulingProblem, new_problem: Problem):
+    def __init__(
+        self,
+        problem: PlanningSchedulingProblem,
+        new_problem: Problem,
+        activities: ActivityActions,
+    ):
         self._problem = problem
         self._new_problem = new_problem
         self._em = problem.environment.expression_manager
         self._epsilon: Optional[Fraction] = (
             None if problem.epsilon is None else Fraction(problem.epsilon)
         )
-        self._action_of: Dict[str, DurativeAction] = {}
-        self._present: Dict[str, FNode] = {}
+        self._activities = activities
+        self._action_of: Dict[str, DurativeAction] = self._activities.action_of
+        self._present: Dict[str, FNode] = self._activities.present
         self._ended: Dict[str, FNode] = {}
         self._timers: List[DurativeAction] = []
         self._count = 0  # numbers the encoded bounds
         self._constraint: Optional[FNode] = None  # the constraint being encoded
-        for activity in problem.activities:
-            action = activity_to_durative_action(activity)
-            new_problem.add_action(action)
-            self._action_of[activity.name] = action
-        for activity in problem.activities:
-            present = self._new_fluent(f"present_{activity.name}")
-            self._present[activity.name] = present
-            action = self._action_of[activity.name]
-            action.add_condition(StartTiming(), self._em.Not(present))
-            action.add_effect(StartTiming(), present, True)
-            if not activity.optional:
-                new_problem.add_goal(present)
-        self._rewriter = _Rewriter(problem, self._present)
+
+    @property
+    def activities(self):
+        """The actions and the presence fluents of the activities."""
+        return self._activities
+
+    @property
+    def present(self) -> Dict[str, FNode]:
+        """The fluent that holds once each activity has started, by its name."""
+        return self._present
 
     @property
     def activity_actions(self) -> List[DurativeAction]:
@@ -268,62 +241,24 @@ class _Encoding:
         """The actions that measure the offsets of the constraints."""
         return list(self._timers)
 
-    def add_constraint(self, constraint: FNode, scope: List[FNode]):
-        """Encodes the given constraint, which holds when every element of the scope holds."""
-        self._constraint = constraint
-        simplifier = self._problem.environment.simplifier
-        kept: List[FNode] = []  # the elements of the scope that are not always true
-        guard: List[FNode] = []  # the same, rewritten
-        for element in scope:
-            rewritten = simplifier.simplify(self._rewriter.rewrite(element))
-            if rewritten.is_false():
-                return  # the constraint is never enforced
-            if not rewritten.is_true():
-                kept.append(element)
-                guard.append(rewritten)
-        body = simplifier.simplify(self._rewriter.rewrite(constraint))
-        for conjunct in body.args if body.is_and() else (body,):
-            if conjunct.is_true():
-                continue
-            if not _has_timepoints(conjunct):
-                self._new_problem.add_goal(
-                    self._em.Implies(self._em.And(guard), conjunct)
-                )
-            else:
-                self._add_comparison(conjunct, kept, guard)
-
     def _unsupported(self, reason: str) -> UPUnsupportedProblemTypeError:
         return UPUnsupportedProblemTypeError(
             f"The constraint {self._constraint} cannot be compiled: {reason}."
         )
 
-    def _add_comparison(self, atom: FNode, scope: List[FNode], guard: List[FNode]):
-        """Encodes the conjunct `atom`, which compares two timepoints."""
-        if atom.is_equals():
-            if self._epsilon is None:
-                raise self._unsupported(
-                    f"the equality {atom} needs the epsilon of the problem"
-                )
-            sides = [(atom.arg(0), atom.arg(1)), (atom.arg(1), atom.arg(0))]
-            strict = False
-        elif atom.is_not() and (atom.arg(0).is_le() or atom.arg(0).is_lt()):
-            # not (a <= b) is b < a, not (a < b) is b <= a
-            inner = atom.arg(0)
-            sides = [(inner.arg(1), inner.arg(0))]
-            strict = inner.is_le()
-        elif atom.is_le() or atom.is_lt():
-            sides = [(atom.arg(0), atom.arg(1))]
-            strict = atom.is_lt()
-        else:
+    def add_comparison(self, comparison: TimepointComparison):
+        """Encodes a conjunct of a constraint that compares two timepoints."""
+        self._constraint = comparison.constraint
+        atom = comparison.atom
+        if atom.is_equals() and self._epsilon is None:
             raise self._unsupported(
-                f"{atom} is not a comparison <=, < or == between two timepoints"
+                f"the equality {atom} needs the epsilon of the problem"
             )
+        guard = [self._present[a.name] for a in comparison.scope]
         bounds = []
-        for lhs, rhs in sides:
-            p, p_offset = self._linear(lhs)
-            q, q_offset = self._linear(rhs)
-            self._check_scope(atom, scope, p, q)
-            bounds.append(self._bound(p, p_offset - q_offset, q, strict, guard))
+        for b in comparison.bounds:
+            self._check_scope(atom, comparison.scope, b.p, b.q)
+            bounds.append(self._bound(b.p, b.k, b.q, b.strict, guard))
         if len(bounds) > 1 and not all(exact for _, exact in bounds):
             raise self._unsupported(
                 f"the equality {atom} has an offset too close to the epsilon of the "
@@ -333,78 +268,45 @@ class _Encoding:
             if encode is not None:
                 encode()
 
-    def _linear(self, side: FNode) -> Tuple[_Timepoint, Fraction]:
-        """Returns the timepoint and the constant offset of a side of a comparison."""
-        point: Optional[_Timepoint] = None
-        offset = Fraction(0)
-        terms: List[Tuple[FNode, int]] = [(side, 1)]
-        while terms:
-            term, sign = terms.pop()
-            if term.is_plus():
-                terms.extend((a, sign) for a in term.args)
-            elif term.is_minus():
-                terms.append((term.arg(0), sign))
-                terms.append((term.arg(1), -sign))
-            elif term.is_int_constant() or term.is_real_constant():
-                offset += sign * Fraction(term.constant_value())
-            elif term.is_timing_exp():
-                if point is not None or sign < 0:
-                    raise self._unsupported(
-                        f"{side} is not a timepoint plus a constant"
-                    )
-                timing = term.timing()
-                up_timepoint = timing.timepoint
-                if up_timepoint.kind == TimepointKind.GLOBAL_START:
-                    point = _GLOBAL_START
-                elif up_timepoint.kind == TimepointKind.GLOBAL_END:
-                    point = _GLOBAL_END
-                else:
-                    assert up_timepoint.container is not None
-                    point = _Timepoint(
-                        self._problem.get_activity(up_timepoint.container),
-                        up_timepoint.kind,
-                    )
-                offset += sign * Fraction(timing.delay)
-            else:
-                raise self._unsupported(f"{side} is not a timepoint plus a constant")
-        return (_GLOBAL_START if point is None else point), offset
-
     def _check_scope(
-        self, atom: FNode, scope: List[FNode], p: _Timepoint, q: _Timepoint
+        self,
+        atom: FNode,
+        scope: List[Activity],
+        p: ActivityTimepoint,
+        q: ActivityTimepoint,
     ):
-        """Rejects the comparison `atom` between `p` and `q` unless every element of its
-        scope (those not always true) is the presence of the optional activity of `p` or
-        `q`: the encoding of a bound only handles the absence of those activities."""
+        """Rejects the comparison `atom` between `p` and `q` unless every activity of its
+        scope is the optional activity of `p` or `q`: the encoding of a bound only handles
+        the absence of those activities."""
         allowed = {
-            pt.activity.present
+            pt.activity.name
             for pt in (p, q)
             if pt.activity is not None and pt.activity.optional
         }
-        for element in scope:
-            if element not in allowed:
+        for activity in scope:
+            if activity.name not in allowed:
                 raise self._unsupported(
-                    f"its scope element {element} is not the presence of an activity "
-                    f"of {atom}"
+                    f"its scope requires the presence of {activity.name}, which is not "
+                    f"an optional activity of {atom}"
                 )
 
     def _bound(
         self,
-        p: _Timepoint,
+        p: ActivityTimepoint,
         k: Fraction,
-        q: _Timepoint,
+        q: ActivityTimepoint,
         strict: bool,
         guard: List[FNode],
     ) -> _Bound:
         """Chooses the encoding of p + k <= q (or < if strict)."""
         eps = self._epsilon
-        if p == _GLOBAL_END:
+        if p == GLOBAL_END_TIMEPOINT:
             raise self._unsupported("the end of the plan is not supported here")
-        if q == _GLOBAL_END:
-            if k < 0 or (k == 0 and not strict):
-                return None, True  # every timepoint is at most the end of the plan
-            raise self._unsupported("the end of the plan is not supported here")
-        if q == _GLOBAL_START:
-            if p == _GLOBAL_START:
+        # timepoint_constraints drops p + k <= GLOBAL_END when it holds and rejects it
+        # otherwise
+        assert q != GLOBAL_END_TIMEPOINT
+        if q == GLOBAL_START_TIMEPOINT:
+            if p == GLOBAL_START_TIMEPOINT:
                 if k < 0 or (k == 0 and not strict):
                     return None, True
                 return (lambda: self._forbid(guard, None)), True
@@ -420,7 +322,7 @@ class _Encoding:
                 )
             exact = not strict or (eps is not None and bound <= eps)
             return (lambda: self._add_deadline(p, bound, None, strict)), exact
-        if p == _GLOBAL_START:
+        if p == GLOBAL_START_TIMEPOINT:
             if k < 0 or (k == 0 and not strict):
                 return None, True  # the start of the plan precedes every timepoint
             if eps is None:
@@ -455,7 +357,9 @@ class _Encoding:
                 )
             )
 
-    def _add_lower_bound(self, p: _Timepoint, k: Fraction, q: _Timepoint, strict: bool):
+    def _add_lower_bound(
+        self, p: ActivityTimepoint, k: Fraction, q: ActivityTimepoint, strict: bool
+    ):
         """Encodes p + k <= q (or <), with k >= 0, p a timepoint of an activity or the
         start of the plan, and q a timepoint of an activity.
 
@@ -530,7 +434,11 @@ class _Encoding:
         p_action.add_effect(StartTiming(), tie, True)
 
     def _add_deadline(
-        self, q: _Timepoint, k: Fraction, p: Optional[_Timepoint], strict: bool
+        self,
+        q: ActivityTimepoint,
+        k: Fraction,
+        p: Optional[ActivityTimepoint],
+        strict: bool,
     ):
         """Encodes q <= p + k (or <), with k >= 0 and q a timepoint of an activity.
 
@@ -601,7 +509,7 @@ class _Encoding:
         q_action.add_condition(StartTiming(), self._em.Not(late))
         q_action.add_effect(StartTiming(), tie, True)
 
-    def _after(self, p: _Timepoint) -> FNode:
+    def _after(self, p: ActivityTimepoint) -> FNode:
         """A fluent that holds after the timepoint p of an activity."""
         assert p.activity is not None
         name = p.activity.name
@@ -638,44 +546,3 @@ class _Encoding:
         )
         self._new_problem.add_fluent(fluent, default_initial_value=False)
         return self._em.FluentExp(fluent)
-
-
-class _Rewriter(IdentityDagWalker):
-    """Replaces the presence of each activity by its fluent and each static fluent by its
-    initial value; timepoints are left unchanged."""
-
-    def __init__(self, problem: PlanningSchedulingProblem, present: Dict[str, FNode]):
-        IdentityDagWalker.__init__(self, problem.environment)
-        self._problem = problem
-        self._present = present
-        self._static_fluents: Set["up.model.Fluent"] = problem.get_static_fluents()
-
-    def rewrite(self, expression: FNode) -> FNode:
-        return self.walk(expression)
-
-    def walk_present_exp(self, expression: FNode, args: List[FNode], **kwargs) -> FNode:
-        return self._present[expression.presence().container]
-
-    def walk_fluent_exp(self, expression: FNode, args: List[FNode], **kwargs) -> FNode:
-        fluent = expression.fluent()
-        if fluent not in self._static_fluents:
-            raise UPProblemDefinitionError(
-                f"The constraint mentions {expression}, but only static fluents can be "
-                "used in a constraint."
-            )
-        value = self._problem.initial_value(self.manager.FluentExp(fluent, args))
-        if value is None:
-            raise UPProblemDefinitionError(
-                f"The constraint mentions {expression}, which has no initial value."
-            )
-        return value
-
-
-def _has_timepoints(expression: FNode) -> bool:
-    stack = [expression]
-    while stack:
-        node = stack.pop()
-        if node.is_timing_exp():
-            return True
-        stack.extend(node.args)
-    return False
