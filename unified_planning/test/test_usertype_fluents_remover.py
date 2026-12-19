@@ -434,6 +434,40 @@ class TestUsertypeFLuentsRemover(unittest_TestCase):
         results = self._check_same_applicability(other, "a", [()])
         self.assertEqual(results, [False, True, True, True])
 
+    def test_renamed_variable_is_not_captured_by_a_quantifier(self):
+        # renaming v of the second effect to v_0 must not capture the v_0
+        # bound by the Exists in its condition
+        problem, T, (o1, o2, o3), x = self._conflict_problem()
+        c1, c2 = problem.fluent("c1"), problem.fluent("c2")
+        q = Fluent("q", t=T)
+        problem.add_fluent(q, default_initial_value=False)
+        problem.set_initial_value(q(o1), True)
+        v = Variable("v", T)
+        v_0 = Variable("v_0", T)
+        a = InstantaneousAction("a")
+        a.add_effect(x, v, And(c1, q(v)), forall=[v])
+        a.add_effect(
+            x, v, And(c2, Exists(And(q(v_0), Not(Equals(v_0, v))), v_0)), forall=[v]
+        )
+        problem.add_action(a)
+        results = self._check_same_applicability(problem, "a", [()])
+        self.assertFalse(results[0])
+
+    def test_renamed_variable_is_not_captured_by_the_walker(self):
+        # the self-pair renames y_t, and the walker also names its variables
+        # after the fluent type (y_t, y_t_0, ...), so the names must not clash
+        problem, T, (o1, o2, o3), x = self._conflict_problem()
+        y = Fluent("y", T, t=T)
+        problem.add_fluent(y, default_initial_value=o1)
+        problem.set_initial_value(y(o2), o2)
+        c1 = problem.fluent("c1")
+        y_t = Variable("y_t", T)
+        a = InstantaneousAction("a")
+        a.add_effect(x, y(y_t), c1, forall=[y_t])
+        problem.add_action(a)
+        results = self._check_same_applicability(problem, "a", [()])
+        self.assertFalse(results[0])
+
     def test_forall_on_its_own_atoms_adds_no_condition(self):
         # forall v: y(v) := z(v) writes a different atom for each v, so it
         # cannot conflict with itself and must not add a condition
