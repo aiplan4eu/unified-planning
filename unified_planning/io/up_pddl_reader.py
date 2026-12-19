@@ -1498,22 +1498,7 @@ class UPPDDLReader:
                         + f"\nError from line: {g_start_line}, col: {g_start_col} to line: {g_end_line}, col: {g_end_col}."
                     )
                 for param_name in g.value[0]:
-                    if param_name not in params:
-                        params[param_name] = param_type
-                    else:
-                        g_start_line, g_start_col = (
-                            lineno(g.locn_start, domain_str),
-                            col(g.locn_start, domain_str),
-                        )
-                        g_end_line, g_end_col = (
-                            lineno(g.locn_end, domain_str),
-                            col(g.locn_end, domain_str),
-                        )
-                        raise SyntaxError(
-                            f"In definition of function {n} the parameter {param_name} "
-                            + f"is defined twice.\nError from line: {g_start_line}, col: {g_start_col}"
-                            + f" to line: {g_end_line}, col: {g_end_col}."
-                        )
+                    params[unique_parameter_name(param_name, params)] = param_type
             # Determine return type: object type if annotated, else RealType
             if len(p) > 1:
                 ret_type_name = str(p[1])

@@ -476,7 +476,9 @@ class AIPDDLConverter:
             self._has_action_costs = True
             self._action_costs = {}
             return
-        params = OrderedDict((v.name, self._variable_type(v)) for v in function.terms)
+        params: OrderedDict[str, Type] = OrderedDict()
+        for v in function.terms:
+            params[unique_parameter_name(v.name, params)] = self._variable_type(v)
         f = Fluent(
             function.name,
             self._tm.RealType(),
