@@ -221,7 +221,7 @@ class UsertypeFluentsRemover(engines.engine.Engine, CompilerMixin):
                         utf_remover.remove_usertype_fluents_from_condition(p)
                     )
                 for c in self._conflicting_assignments_conditions(
-                    old_action.effects, fluents_map, em
+                    old_action.effects, fluents_map, em, utf_remover
                 ):
                     new_action.add_precondition(
                         utf_remover.remove_usertype_fluents_from_condition(c)
@@ -249,7 +249,7 @@ class UsertypeFluentsRemover(engines.engine.Engine, CompilerMixin):
                         )
                 for t, el in old_action.effects.items():
                     for c in self._conflicting_assignments_conditions(
-                        el, fluents_map, em
+                        el, fluents_map, em, utf_remover
                     ):
                         new_action.add_condition(
                             t, utf_remover.remove_usertype_fluents_from_condition(c)
@@ -394,6 +394,7 @@ class UsertypeFluentsRemover(engines.engine.Engine, CompilerMixin):
         effects: List[Effect],
         fluents_map: Dict[Fluent, Fluent],
         em: ExpressionManager,
+        utf_remover: UsertypeFluentsWalker,
     ) -> List[FNode]:
         """
         Returns the conditions that keep two assignments of different values to
@@ -412,6 +413,9 @@ class UsertypeFluentsRemover(engines.engine.Engine, CompilerMixin):
         :param effects: The effects that happen at the same time.
         :param fluents_map: The map from the usertype fluents to the new ones.
         :param em: The expression manager.
+        :param utf_remover: The walker that translates the conditions; the
+            renamed variables take fresh names from it, so they capture no
+            variable of the problem and none that it generates later.
         :return: The conditions that are not trivially true.
         """
         assignments = [
@@ -435,17 +439,13 @@ class UsertypeFluentsRemover(engines.engine.Engine, CompilerMixin):
                         continue
                 if first.fluent.fluent() != second.fluent.fluent():
                     continue
-                # rename the variables of the second effect apart from the first one
-                used_names = {v.name for v in first.forall}
+                # rename the variables of the second effect apart from every
+                # name in the problem, since substitute does not respect the
+                # variables bound inside the expressions
                 renaming: Dict[Expression, Expression] = {}
                 renamed_vars: List[Variable] = []
                 for v in second.forall:
-                    new_name = v.name
-                    count = 0
-                    while new_name in used_names:
-                        new_name = f"{v.name}_{count}"
-                        count += 1
-                    used_names.add(new_name)
+                    new_name = utf_remover._get_fresh_name(v.name)
                     new_var = Variable(new_name, v.type, em.environment)
                     renamed_vars.append(new_var)
                     renaming[em.VariableExp(v)] = em.VariableExp(new_var)
