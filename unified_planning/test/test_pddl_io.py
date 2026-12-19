@@ -427,6 +427,65 @@ class TestPddlIO(unittest_TestCase):
             pddl_domain,
         )
 
+    def test_repeated_predicate_parameter_names(self):
+        # PDDL allows repeated names in a predicate signature, e.g. `(in ?obj ?obj)`
+        # in the logistics00 benchmark; only the positions matter (#816)
+        domain_str = """
+        (define (domain d)
+          (:requirements :strips :typing)
+          (:types thing)
+          (:predicates (rel ?x - thing ?x - thing)))
+        """
+        problem_str = """
+        (define (problem p)
+          (:domain d)
+          (:objects a b - thing)
+          (:init (rel a b))
+          (:goal (rel a b)))
+        """
+        for reader in (
+            PDDLReader(deactivate_fallback=True),
+            PDDLReader(force_up_pddl_reader=True),
+        ):
+            problem = reader.parse_problem_string(domain_str, problem_str)
+            rel = problem.fluent("rel")
+            self.assertEqual([p.name for p in rel.signature], ["x", "x_1"])
+            a, b = problem.object("a"), problem.object("b")
+            self.assertEqual(problem.initial_value(rel(a, b)), TRUE())
+            self.assertEqual(problem.initial_value(rel(b, a)), FALSE())
+            self.assertEqual(problem.goals, [rel(a, b)])
+
+    def test_repeated_function_parameter_names(self):
+        # Functions follow the same rule as predicates: `(f ?x ?x - thing)` is binary (#816)
+        domain_str = """
+        (define (domain d)
+          (:requirements :strips :typing :numeric-fluents)
+          (:types thing)
+          (:predicates (done))
+          (:functions (f ?x ?x - thing) - number)
+          (:action act
+            :parameters (?a ?b - thing)
+            :precondition (> (f ?a ?b) 0)
+            :effect (done)))
+        """
+        problem_str = """
+        (define (problem p)
+          (:domain d)
+          (:objects a b - thing)
+          (:init (= (f a b) 3) (= (f b a) 0))
+          (:goal (done)))
+        """
+        for reader in (
+            PDDLReader(deactivate_fallback=True),
+            PDDLReader(force_up_pddl_reader=True),
+        ):
+            problem = reader.parse_problem_string(domain_str, problem_str)
+            f = problem.fluent("f")
+            self.assertEqual([p.name for p in f.signature], ["x", "x_1"])
+            a, b = problem.object("a"), problem.object("b")
+            self.assertEqual(problem.initial_value(f(a, b)).constant_value(), 3)
+            self.assertEqual(problem.initial_value(f(b, a)).constant_value(), 0)
+
     def test_renamings(self):
         problem = self.problems["hierarchical_blocks_world"].problem
         problem = problem.clone()
