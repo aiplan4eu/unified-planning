@@ -483,8 +483,10 @@ class TestPddlIO(unittest_TestCase):
             f = problem.fluent("f")
             self.assertEqual([p.name for p in f.signature], ["x", "x_1"])
             a, b = problem.object("a"), problem.object("b")
-            self.assertEqual(problem.initial_value(f(a, b)).constant_value(), 3)
-            self.assertEqual(problem.initial_value(f(b, a)).constant_value(), 0)
+            ab, ba = problem.initial_value(f(a, b)), problem.initial_value(f(b, a))
+            assert ab is not None and ba is not None
+            self.assertEqual(ab.constant_value(), 3)
+            self.assertEqual(ba.constant_value(), 0)
 
     def test_renamings(self):
         problem = self.problems["hierarchical_blocks_world"].problem
